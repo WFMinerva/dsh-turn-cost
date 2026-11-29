@@ -8,6 +8,8 @@ A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) web 
 
 ## 界面
 
+下图和读数均为合成示意，不来自真实会话，也不是费率算例。
+
 会话累计（输入框上方，与 dsh 官方统计条同一带）：
 
 ![会话累计读数与官方统计条并排](assets/screenshots/session-total.png)
@@ -21,13 +23,13 @@ A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) web 
 **每轮费用**：每条 AI 最终回复的操作行里多一行灰色小字。
 
 ```
-本轮 ¥0.67 · 332万 token · 缓存读 100%
+本轮 ¥0.01 · 8000 token · 缓存读 75%
 ```
 
 **会话累计**：输入框下方（与 dsh 官方统计条同一带）显示整会话汇总，并带上该会话实际用过的模型名。
 
 ```
-deepseek-flash · 本会话 ¥15.42 · 3280万 token · 缓存读 99%
+deepseek-flash · 本会话 ¥0.12 · 12万 token · 缓存读 80%
 ```
 
 - **用量取自 provider 上报值**：未缓存输入、缓存读、缓存写、输出四桶分别统计，不是按文本估算 token。
