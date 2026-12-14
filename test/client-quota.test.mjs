@@ -5,10 +5,11 @@ import vm from "node:vm";
 
 const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
 
-function loadClient() {
+function loadClient(localStorage) {
   let factory;
   const context = {
     window: {
+      localStorage,
       __ModuleLoader__: {
         load(definition) {
           factory = definition.factory;
@@ -21,6 +22,7 @@ function loadClient() {
 
   const registrations = [];
   const react = {
+    useSyncExternalStore(_subscribe, read) { return read(); },
     states: [],
     useState() {
       return [this.states.shift(), () => {}];
@@ -63,7 +65,7 @@ function loadClient() {
     assert.equal(typeof found, "function", `the client must register its actual ${id} component`);
     return found;
   };
-  return { react, badge: component("turn-cost"), dock: component("turn-cost-dock") };
+  return { react, badge: component("turn-cost"), dock: component("turn-cost-dock"), settings: component("turn-cost-display") };
 }
 
 const t = (key, values) => `${key} ${JSON.stringify(values)}`;
@@ -86,8 +88,8 @@ function renderBadge(outcome, quota) {
 }
 
 /** Render the real composer-dock line. `projection` stands in for `tokenUsage`. */
-function renderDock(outcome, { projection, quota } = {}) {
-  const { dock, react } = loadClient();
+function renderDock(outcome, { projection, quota, client = loadClient() } = {}) {
+  const { dock, react } = client;
   react.states = [outcome, quota ?? null];
   return dock({
     sessionId: "redacted-session",
@@ -194,4 +196,51 @@ test("real dock line never presents the official token counts as its own figure"
 
   const pending = renderDock(null, { projection });
   assert.match(pending.props.children[0].props.children, /^dock\.pending /);
+});
+
+test("dock controls update the current session and persist only the chosen fields", () => {
+  const storage = new Map();
+  const store = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+  const client = loadClient(store);
+  const controls = () => client.settings({ t }).props.children;
+  const priced = { ok: true, value: { ...baseResult, cost: 1.25, models: ["example"] } };
+  const quota = { session: { providers: ["kimi"] }, routes: {
+    kimi: { kind: "kimi-usages", ok: true, windows: [{ name: "7d", remaining: 80 }] },
+  } };
+  controls()[2].props.onClick();
+  for (const current of [client, loadClient(store)]) {
+    const view = renderDock(priced, { client: current, quota });
+    assert.equal(view.props.children[0].props.children, 'display.amount {"cost":"¥1.25"}');
+    assert.equal(view.props.children[1], null);
+  }
+  assert.deepEqual([...storage.values()], ['["cost"]']);
+  const toggle = (idx, checked) => controls()[1][idx].props.children[0].props.onChange({ target: { checked } });
+  toggle(2, true);
+  assert.match(renderDock(priced, { client }).props.children[0].props.children, /display\.usage/);
+  toggle(0, false);
+  assert.doesNotMatch(renderDock(priced, { client }).props.children[0].props.children, /¥|cache|example/);
+  toggle(2, false);
+  assert.equal(renderDock(priced, { client }), null);
+  toggle(4, true);
+  assert.match(renderDock(priced, { client, quota }).props.children[1].props.children, /remaining/);
+  controls()[3].props.onClick();
+  assert.match(renderDock(priced, { client }).props.children[0].props.children, /dock\.line/);
+});
+
+test("cost only preserves pending, unpriced and failure states even when storage is blocked", () => {
+  const blocked = () => { throw Error("unavailable"); };
+  const client = loadClient({ getItem: blocked, setItem: blocked });
+  client.settings({ t }).props.children[2].props.onClick();
+  const line = outcome => renderDock(outcome, { client, projection: baseResult }).props.children[0].props.children;
+  assert.match(line(null), /display\.loading/);
+  assert.match(line({ ok: false }), /display\.error/);
+  assert.match(line({ ok: true, value: baseResult }), /display\.missing/);
+  assert.doesNotMatch(line({ ok: true, value: null }), /¥|tokens|cache/);
+});
+
+test("invalid saved fields fall back to all fields", () => {
+  for (const raw of ["bad", "null", '["unknown"]']) {
+    const client = loadClient({ getItem: () => raw });
+    assert.ok(client.settings({ t }).props.children[1].every(label => label.props.children[0].props.checked));
+  }
 });

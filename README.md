@@ -10,7 +10,7 @@ A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) web 
 
 下图和读数均为合成示意，不来自真实会话，也不是费率算例。
 
-会话累计（输入框上方，与 dsh 官方统计条同一带）：
+会话累计（与 dsh 官方统计条同一带）：
 
 ![会话累计读数与官方统计条并排](assets/screenshots/session-total.png)
 
@@ -31,6 +31,14 @@ A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) web 
 ```
 deepseek-flash · 本会话 ¥0.12 · 12万 token · 缓存读 80%
 ```
+
+**只想看会话费用？** 打开 **设置 → 通用设置 → 底栏显示 · dsh-turn-cost**，点击 **仅费用**。搭配 DSH 的「性能与用量 → 详细」，可以避免重复显示模型名和用量。
+
+- 默认全部显示。会话费用、模型名、Token 数、缓存命中率和 Kimi 额度可分别勾选。全部取消会隐藏插件底栏，「全部显示」可恢复默认。每轮读数不受影响。
+- 选择保存在当前客户端的本地存储中，只记录字段名。禁用本地存储时，选择仅在当前页面有效。
+- 每轮读数和底栏字号跟随 DSH 的统计条。正常调整「字号大小」时，辅助文字可能间隔几档才变化。
+
+### 统计规则
 
 - **用量取自 provider 上报值**：未缓存输入、缓存读、缓存写、输出四桶分别统计，不是按文本估算 token。
 - **一条用户消息算一轮**：中间的模型与工具步骤合并计为一轮，不重复计费。
