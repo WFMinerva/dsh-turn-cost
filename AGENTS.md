@@ -20,7 +20,8 @@
 
 ## 开工顺序
 
-1. 读本仓库 `CURRENT_STATE.md`（恢复点，含未验证项）→ 读 `..\tool-library\AGENTS.md` → 按需读 `docs/DEVELOPMENT.md`。
+1. 读本仓库 `CURRENT_STATE.md`（公开验证记录，含未验证项）→ 读 `..\tool-library\AGENTS.md` → 按需读 `docs/DEVELOPMENT.md`。
+   **新对话接续**：若根目录有 `HANDOFF.local.md`，开工前先读其「接手速读」，再按任务查对应的调研证据、评审记录和待核项。该文件仅供本机使用，不提交、不打包、不外发。没有此文件时按公开文档继续。历史结论按日期和版本使用，旧会话的授权不自动延续。
 2. **本地参考实现**：`..\tool-library\dsh-notion` 是本机按当前官方机制接入的插件（本地路径 → `link:`、`dsh.bundle` + `cordis.patch.yml`、精确钉版）。只参考其**通用工程与安装方式**，不照搬其权限/凭据/业务逻辑。
 3. 涉及宿主行为：以**当前安装版本对应的**官方文档与运行时为准（`deepseek-ai/deepseek-harness` 的对应 tag、桌面应用 `app.asar` 内的实际实现、官方 Inspect Provider）。
 
