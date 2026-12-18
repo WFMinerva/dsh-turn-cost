@@ -2,6 +2,13 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 维护，版本号遵循语义化版本。
 
+## [0.7.0] - 2026-12-18
+
+### Added
+
+- 每轮回复显示输出速度（tok/s），支持按量计费和订阅路由。感谢 [@luo81pix](https://github.com/luo81pix) 在 [#8](https://github.com/WFMinerva/dsh-turn-cost/pull/8) 中贡献实现和测试。
+- 读取历史会话时，备用日志路径也能统计速度。磁盘和内存中的同一步只算一次。缺少有效数据时隐藏速度，正速度舍入为零时显示 `<0.1 tok/s`。
+
 ## [0.6.3] - 2026-12-14
 
 ### Fixed
