@@ -244,3 +244,25 @@ test("invalid saved fields fall back to all fields", () => {
     assert.ok(client.settings({ t }).props.children[1].every(label => label.props.children[0].props.checked));
   }
 });
+
+test("real client badge appends the per-turn output speed when a decode span is reported", () => {
+  const view = renderBadge({ ok: true, value: { ...baseResult, provider: "deepseek-official", cost: 1.25, decodeMs: 500, decodeTokens: 75 } }, null);
+  assert.match(view.props.children, /badge\.line /);
+  assert.match(view.props.children, / · badge\.speed \{"tps":"150"\}$/);
+});
+
+test("real client badge omits the speed reading when the decode data is missing or unusable", () => {
+  for (const extra of [{}, { decodeMs: 0, decodeTokens: 30 }, { decodeMs: 500, decodeTokens: 0 }]) {
+    const view = renderBadge({ ok: true, value: { ...baseResult, provider: "deepseek-official", cost: 1.25, ...extra } }, null);
+    assert.doesNotMatch(view.props.children, /badge\.speed/);
+  }
+});
+
+test("real client badge appends the speed to subscription-route readouts too", () => {
+  const view = renderBadge(
+    { ok: true, value: { ...baseResult, provider: "kimi-coding", decodeMs: 2000, decodeTokens: 5 } },
+    { routes: { "kimi-coding": { ok: true, windows: [{ name: "7d", limit: 100, used: 20, remaining: 80 }] } } },
+  );
+  assert.match(view.props.children, /^badge\.quotaNoBooster /);
+  assert.match(view.props.children, / · badge\.speed \{"tps":"2\.5"\}$/);
+});

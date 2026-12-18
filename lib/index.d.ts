@@ -49,6 +49,10 @@ export interface TurnCostQueryResult extends TurnCostAggregate {
   provider?: string;
   /** Provider requests the turn folded into. */
   requests: number;
+  /** Summed decode time over the turn's assembled steps, ms. Present only when a decode span was recorded. */
+  decodeMs?: number;
+  /** Provider-reported output tokens over the same steps. Present with a decode span. */
+  decodeTokens?: number;
 }
 
 /** Result of `turnCost/sessionTotals`. */
