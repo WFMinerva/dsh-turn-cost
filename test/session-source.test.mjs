@@ -17,6 +17,10 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { zstdCompressSync } from "node:zlib";
 import { TurnCostService } from "../lib/index.js";
 import { costOfSession, foldEvents, foldSessionEvents, messageTurnsOf, sessionLogSignature } from "../lib/fold.js";
 
@@ -249,6 +253,78 @@ test("the log scan prices a live-only session when no sessionQuery is composed",
   const totals = await service.sessionTotals({ sessionId: "s1" });
   assert.equal(totals.steps, 1, "without an official service the live-session fold must serve the readout");
   assert.equal(totals.priced, 1);
+});
+
+/** Persist a synthetic session in the same versioned, multi-frame format the fallback reads. */
+async function writeHistory(t, events) {
+  const root = await mkdtemp(join(tmpdir(), "turn-cost-history-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, "workspace", "s1");
+  await mkdir(dir, { recursive: true });
+  const frames = events.map(event => zstdCompressSync(Buffer.from(JSON.stringify(event) + "\n")));
+  await writeFile(join(dir, "session.v3.jsonl.zstd"), Buffer.concat(frames));
+  return root;
+}
+
+function timedLog(output = 75, duration = 500) {
+  const events = officialLog({ output });
+  const message = events.find(event => event.type === "assistant/message");
+  message.data.stream = [{ type: "text-chunks", index: 0, time0: message.time - duration, texts: ["hello"], dt: [] }];
+  return events;
+}
+
+test("a disk-only turn retains its speed if sessionQuery is absent or refuses the read", async t => {
+  const events = timedLog();
+  const root = await writeHistory(t, events);
+  const request = { sessionId: "s1", messageId: "m1" };
+  function withQuery(backend) {
+    const { ctx } = makeCtx({ get: key => key === "sessionQuery" ? backend : undefined });
+    return new TurnCostService(ctx, {});
+  }
+  const expected = await withQuery(officialService(events)).query(request);
+  assert.equal(expected.decodeTokens, 75);
+  assert.equal(expected.decodeMs, 500);
+  assert.ok(expected.cost > 0);
+  for (const backend of [undefined, { async readSession() { throw new Error("read refused"); } }]) {
+    const service = withQuery(backend);
+    service.sessionsRoot = root;
+    assert.deepEqual(await service.query(request), expected);
+  }
+});
+
+test("the log scan merges timed steps before summing and prefers the live copy on overlap", async t => {
+  const disk = timedLog(90, 600);
+  // A second step of the same turn exists only on disk.
+  const step = [
+    { type: "step/start", time: 1_700_000_002_200, data: { turn: 1, step: 2 } },
+    { type: "assistant/message", time: 1_700_000_002_700, data: {
+      turn: 1, step: 2, message: { id: "m2", role: "assistant" }, usage: { inputTokens: 100, outputTokens: 25 },
+      stream: [{ type: "reasoning-chunks", index: 0, time0: 1_700_000_002_450, texts: ["a"], dt: [] }],
+    } },
+    { type: "step/end", time: 1_700_000_002_800, data: { turn: 1, step: 2 } },
+  ];
+  const end = disk.find(event => event.type === "turn/end");
+  end.time = 1_700_000_002_900;
+  disk.splice(disk.indexOf(end), 0, ...step);
+  disk.forEach((event, index) => { event.seq = index + 1; });
+  const live = timedLog(75, 500);
+  const service = new TurnCostService(makeCtx({ live: [liveSession("s1", live)] }).ctx, {});
+  service.sessionsRoot = await writeHistory(t, disk);
+  const result = await service.query({ sessionId: "s1", messageId: "m2" });
+  assert.equal(result.steps, 2);
+  assert.equal(result.outputTokens, 100);
+  assert.equal(result.decodeTokens, 100);
+  assert.equal(result.decodeMs, 750);
+  assert.equal((await service.sessionTotals({ sessionId: "s1" })).cost, result.cost);
+});
+
+test("a live replacement without timing cannot inherit the old disk speed", async t => {
+  const service = new TurnCostService(makeCtx({ live: [liveSession("s1", officialLog({ output: 40 }))] }).ctx, {});
+  service.sessionsRoot = await writeHistory(t, timedLog());
+  const result = await service.query({ sessionId: "s1", messageId: "m1" });
+  assert.equal(result.outputTokens, 40);
+  assert.equal("decodeMs" in result, false);
+  assert.equal("decodeTokens" in result, false);
 });
 
 test("an unreadable session degrades to no figure rather than an invented one", async () => {

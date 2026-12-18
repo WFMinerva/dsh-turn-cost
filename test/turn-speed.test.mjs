@@ -122,6 +122,16 @@ test("multiple assembled steps in one turn are summed", async () => {
   assert.equal(result.decodeTokens, 50);
 });
 
+test("untimed steps count towards usage but do not inflate throughput", async () => {
+  const result = await speedOf([
+    start(1, 1, 1000), msg(1, 1, 1400, 80), end(1, 1, 1500),
+    start(1, 2, 1600), msg(1, 2, 2200, 20, [textChunks(1700, ["ok"], [])]),
+  ]);
+  assert.equal(result.outputTokens, 100);
+  assert.equal(result.decodeTokens, 20);
+  assert.equal(result.decodeMs, 500);
+});
+
 test("a cancelled step that never assembled a message contributes nothing", async () => {
   const result = await speedOf([
     start(1, 1, 1000), attempt(1, 1, 1100, [textChunks(1150, ["x"], [])]), end(1, 1, 1300),

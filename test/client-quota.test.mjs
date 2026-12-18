@@ -251,8 +251,15 @@ test("real client badge appends the per-turn output speed when a decode span is 
   assert.match(view.props.children, / · badge\.speed \{"tps":"150"\}$/);
 });
 
+test("positive throughput never rounds down to a zero reading", () => {
+  for (const [decodeMs, expected] of [[30_000, "<0.1"], [20_001, "<0.1"], [20_000, "0.1"], [10_000, "0.1"]]) {
+    const view = renderBadge({ ok: true, value: { ...baseResult, decodeMs, decodeTokens: 1 } }, null);
+    assert.ok(view.props.children.endsWith(t("badge.speed", { tps: expected })), view.props.children);
+  }
+});
+
 test("real client badge omits the speed reading when the decode data is missing or unusable", () => {
-  for (const extra of [{}, { decodeMs: 0, decodeTokens: 30 }, { decodeMs: 500, decodeTokens: 0 }]) {
+  for (const extra of [{}, { decodeMs: 0, decodeTokens: 30 }, { decodeMs: 500, decodeTokens: 0 }, { decodeMs: Infinity, decodeTokens: 1 }]) {
     const view = renderBadge({ ok: true, value: { ...baseResult, provider: "deepseek-official", cost: 1.25, ...extra } }, null);
     assert.doesNotMatch(view.props.children, /badge\.speed/);
   }
