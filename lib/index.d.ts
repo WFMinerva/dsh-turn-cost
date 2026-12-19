@@ -60,6 +60,10 @@ export interface TurnCostSessionTotals extends TurnCostAggregate {
   sessionId: string;
   /** Durable session title, when the log recorded one. */
   title?: string;
+  /** Model of the latest provider-reported sample (most recent request), when recorded. */
+  lastModel?: string;
+  /** Provider of the latest provider-reported sample, when recorded. */
+  lastProvider?: string;
 }
 
 /** Stable failure codes the quota endpoint reports instead of throwing. */
