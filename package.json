@@ -1,6 +1,6 @@
 {
   "name": "dsh-turn-cost",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Per-turn/session estimated cost plus subscription quota windows for DeepSeek Harness (dsh), shown in the Web UI: pay-as-you-go DeepSeek routes show money, Kimi/Aliyun subscription routes show tokens plus the official live window reading",
   "type": "module",
   "packageManager": "npm@11.16.0",
@@ -71,6 +71,12 @@
   ],
   "license": "MIT",
   "author": "Dong CHEN",
+  "contributors": [
+    {
+      "name": "luo81pix",
+      "url": "https://github.com/luo81pix"
+    }
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/WFMinerva/dsh-turn-cost.git"
