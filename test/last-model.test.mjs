@@ -54,6 +54,18 @@ test("sessionTotals reports the provider of the latest sample alongside lastMode
   ]).sessionTotals({ sessionId: "last-provider" });
   assert.equal(totals.lastModel, "model-b");
   assert.equal(totals.lastProvider, "provider-b");
+  assert.equal(totals.kimiRoute, undefined);
+});
+
+test("a mixed session keeps its configured Kimi dock route even after switching away", async () => {
+  const service = makeService([
+    header(100, "model-a", "kimi-custom"), message(1, 1, 1000, 10),
+    header(2000, "model-b", "deepseek-official"), message(2, 1, 3000, 10),
+  ]);
+  service.quotaRoutes["kimi-custom"] = { kind: "kimi-usages" };
+  const totals = await service.sessionTotals({ sessionId: "mixed" });
+  assert.equal(totals.lastProvider, "deepseek-official");
+  assert.equal(totals.kimiRoute, "kimi-custom");
 });
 
 test("sessionTotals.lastModel is undefined when no sample recorded a model", async () => {

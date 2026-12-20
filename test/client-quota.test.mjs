@@ -61,7 +61,11 @@ function loadClient(localStorage, document) {
     },
   };
   const jsxRuntime = {
-    jsx(type, props) {
+    jsx(type, props, key) {
+      if (typeof type === "function") {
+        react.readoutKey = key;
+        return type(props);
+      }
       return { type, props };
     },
     jsxs(type, props) {
@@ -324,6 +328,29 @@ test("turning every turn field off hides the badge", () => {
   assert.equal(view, null);
 });
 
+test("all turn fields off suppresses even a pending placeholder, retries and RPCs", () => {
+  const client = loadClient(makeStorage({ "dsh-turn-cost.prefs.v1": '{"turn":[]}' }));
+  client.react.states = [null, null, false, true, 0];
+  const unexpected = () => assert.fail("a hidden badge should not query");
+  assert.equal(client.badge({ sessionId: "s", messageId: "m", t, queryCost: unexpected, queryQuota: unexpected }), null);
+  client.flushEffects();
+  assert.equal(client.timers.size, 0);
+});
+
+test("recycling a message or switching sessions remounts the stateful readout", () => {
+  const client = loadClient(makeStorage());
+  function key(sessionId, messageId) {
+    client.react.states = [null, null, false, false, 0];
+    if (messageId) client.badge({ sessionId, messageId, t });
+    else client.dock({ sessionId, t });
+    return client.react.readoutKey;
+  }
+  assert.equal(key("a", "m"), key("a", "m"));
+  assert.notEqual(key("a", "m"), key("a", "n"));
+  assert.notEqual(key("a", "m"), key("b", "m"));
+  assert.notEqual(key("a"), key("b"));
+});
+
 test("an unpriced turn never prints ¥0.00 as its price", () => {
   const view = renderBadge({ ok: true, value: { ...baseResult, provider: "unknown-provider", cost: 0, priced: 0, unpriced: 1 } }, null);
   const text = textOf(view);
@@ -370,7 +397,7 @@ test("the per-turn quota switch hides only the subscription-window reading", () 
 
 test("the dock keeps the 0.6.3 Kimi quota reading and its switch", () => {
   const client = loadClient(makeStorage());
-  const outcome = { ok: true, value: { ...baseResult, cost: 1.25, models: ["example"], lastModel: "example" } };
+  const outcome = { ok: true, value: { ...baseResult, cost: 1.25, models: ["example"], lastModel: "example", kimiRoute: "kimi-coding" } };
   const quota = {
     session: { providers: ["kimi-coding"] },
     routes: { "kimi-coding": { kind: "kimi-usages", ok: true, windows: [{ name: "7d", remaining: 80 }] } },
@@ -413,7 +440,7 @@ test("real dock line never presents the official token counts as its own figure"
 test("dock controls update the current session, keep quota and persist the chosen fields", () => {
   const store = makeStorage();
   const client = loadClient(store);
-  const priced = { ok: true, value: { ...baseResult, cost: 1.25, models: ["example"], lastModel: "example" } };
+  const priced = { ok: true, value: { ...baseResult, cost: 1.25, models: ["example"], lastModel: "example", kimiRoute: "kimi-coding" } };
   const quota = {
     session: { providers: ["kimi-coding"] },
     routes: { "kimi-coding": { kind: "kimi-usages", ok: true, windows: [{ name: "7d", remaining: 80 }] } },
@@ -448,6 +475,9 @@ test("cost only preserves pending, unpriced and failure states even when storage
   assert.match(line(null), /display\.loading/);
   assert.match(line({ ok: false }), /display\.error/);
   assert.match(line({ ok: true, value: baseResult }), /display\.missing/);
+  assert.match(line({ ok: true, value: { ...baseResult, priced: 1, unpriced: 0 } }), /¥0\.00/);
+  assert.match(line({ ok: true, value: { ...baseResult, priced: 1, unpriced: 1 } }), /display\.missing/);
+  assert.match(line({ ok: true, value: { ...baseResult, priced: 0, unpriced: 1 } }), /display\.missing/);
   assert.doesNotMatch(line({ ok: true, value: null }), /¥|tokens|cache/);
 });
 
@@ -651,7 +681,7 @@ test("a slow per-turn read shows a calculating pill instead of nothing", () => {
     sessionId: "redacted-session",
     t,
     queryCost: () => new Promise(() => {}),
-    queryQuota: async () => ({ ok: false }),
+    queryQuota: () => assert.fail("no quota while the cost query is pending"),
   };
   // Pending, but not long enough to announce: a live turn never flashes a pill.
   client.react.states = [null, null, false, false];
@@ -679,7 +709,7 @@ test("a turn the host cannot place yet is retried instead of staying blank", asy
       calls += 1;
       return { ok: true, value: null };
     },
-    queryQuota: async () => ({ ok: false }),
+    queryQuota: () => assert.fail("no quota during retries"),
   };
   client.react.states = [null, null, false, false, 0];
   assert.equal(client.badge(props), null, "the first render shows nothing yet");

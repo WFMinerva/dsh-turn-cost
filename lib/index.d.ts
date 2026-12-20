@@ -64,6 +64,8 @@ export interface TurnCostSessionTotals extends TurnCostAggregate {
   lastModel?: string;
   /** Provider of the latest provider-reported sample, when recorded. */
   lastProvider?: string;
+  /** First configured Kimi route used anywhere in the session, for the dock. */
+  kimiRoute?: string;
 }
 
 /** Stable failure codes the quota endpoint reports instead of throwing. */
@@ -123,8 +125,8 @@ export declare class TurnCostService {
   query(request: { sessionId: string; turn?: number; messageId?: string }): Promise<TurnCostQueryResult | null>;
   /** Whole-session aggregate, or null when the session has no usage. */
   sessionTotals(request: { sessionId: string }): Promise<TurnCostSessionTotals | null>;
-  /** Live subscription-window reading per configured route. */
-  quota(request?: { sessionId?: string }): Promise<QuotaSnapshot>;
+  /** Live reading for one configured route, or all routes if routeId is omitted. */
+  quota(request?: { sessionId?: string; routeId?: string }): Promise<QuotaSnapshot>;
 }
 
 export default TurnCostService;
