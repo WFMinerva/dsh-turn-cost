@@ -70,11 +70,11 @@ test("isPeak: weekend becomes all off-peak at the official cutoff without rewrit
   assert.equal(isPeak(atBeijing(2026, 8, 31, 15)), true); // Monday unchanged
 });
 
-test("statutory holidays: the built-in table is exactly the 2026 State Council arrangement", () => {
+test("statutory holidays: the 2026 State Council arrangement is preserved", () => {
   // 《国务院办公厅关于2026年部分节假日安排的通知》国办发明电〔2025〕7号（2025-11-04），
   // i.e. the arrangement the official pricing footnote points at. Ranges inclusive.
   assert.deepEqual(
-    STATUTORY_HOLIDAY_RANGES.map(([from, to]) => `${from}..${to}`),
+    STATUTORY_HOLIDAY_RANGES.filter(([from]) => from.startsWith("2026-")).map(([from, to]) => `${from}..${to}`),
     [
       "2026-01-01..2026-01-03", // 元旦
       "2026-02-15..2026-02-23", // 春节（9 天，不是新闻摘要里的 8 天）
@@ -85,15 +85,69 @@ test("statutory holidays: the built-in table is exactly the 2026 State Council a
       "2026-10-01..2026-10-07", // 国庆节
     ],
   );
-  assert.equal(STATUTORY_HOLIDAYS.length, 3 + 9 + 3 + 5 + 3 + 3 + 7); // 33 天
+  assert.equal(STATUTORY_HOLIDAYS.filter(day => day.startsWith("2026-")).length, 33);
+});
+
+test("statutory holidays: no overlaps and no makeup weekends in the holiday table", () => {
   assert.equal(new Set(STATUTORY_HOLIDAYS).size, STATUTORY_HOLIDAYS.length); // 区间不重叠
-  assert.equal(STATUTORY_HOLIDAYS[0], "2026-01-01");
-  assert.equal(STATUTORY_HOLIDAYS.at(-1), "2026-10-07");
   // 调休上班日是工作日、不是节假日，且按官方安排全都落在周末。
   for (const day of MAKEUP_WORKDAY_WEEKENDS) {
     const weekday = new Date(`${day}T12:00:00+08:00`).getUTCDay();
     assert.ok(weekday === 0 || weekday === 6, `${day} 应为周末`);
     assert.equal(STATUTORY_HOLIDAYS.includes(day), false, `${day} 是上班日`);
+  }
+});
+
+test("2027: check all 365 Beijing days against the State Council calendar", () => {
+  // 国办发明电〔2026〕10号. Keep an independent day list, including both one-day holidays.
+  const daysOff = new Set([
+    "01-01", "01-02", "01-03",
+    "02-05", "02-06", "02-07", "02-08", "02-09", "02-10", "02-11", "02-12", "02-13",
+    "04-03", "04-04", "04-05",
+    "05-01", "05-02", "05-03", "05-04", "05-05",
+    "06-09", "09-15",
+    "10-01", "10-02", "10-03", "10-04", "10-05", "10-06", "10-07",
+  ]);
+  assert.deepEqual(STATUTORY_HOLIDAYS.filter(day => day.startsWith("2027-")), [...daysOff].map(day => "2027-" + day));
+  assert.deepEqual(MAKEUP_WORKDAY_WEEKENDS.filter(day => day.startsWith("2027-")), [
+    "2027-01-31", "2027-02-14", "2027-05-08", "2027-09-26", "2027-10-09",
+  ]);
+  const peakHours = new Set([9, 10, 11, 14, 15, 16, 17]);
+  let peaks = 0;
+  for (let day = 1; day <= 365; day++) {
+    const calendar = new Date(Date.UTC(2027, 0, day));
+    const date = calendar.toISOString().slice(0, 10);
+    const holiday = daysOff.has(date.slice(5));
+    const weekday = calendar.getUTCDay();
+    for (let hour = 0; hour < 24; hour++) {
+      const time = atBeijing(2027, 1, day, hour);
+      assert.equal(isStatutoryHoliday(time), holiday, date);
+      const peak = isPeak(time);
+      assert.equal(peak, !holiday && weekday >= 1 && weekday <= 5 && peakHours.has(hour), `${date} ${hour}:00`);
+      if (peak) peaks++;
+    }
+  }
+  assert.equal(peaks, 243 * 7);
+});
+
+test("2027: New Year changes the tariff by Beijing date for built-in and custom cards", () => {
+  const midnight = Date.parse("2026-12-31T16:00:00Z");
+  assert.equal(isStatutoryHoliday(midnight - 1), false);
+  assert.equal(isStatutoryHoliday(midnight), true);
+  assert.equal(isStatutoryHoliday(atBeijing(2027, 1, 4, 0) - 1), true);
+  assert.equal(isStatutoryHoliday(atBeijing(2027, 1, 4, 0)), false);
+  const rates = mergeRates(builtinRates(), { models: {
+    custom: { peak: { input: 7 }, offPeak: { input: 3 } },
+    flat: { input: 5 },
+  } });
+  for (const [model, peak, offPeak] of [
+    ["deepseek-flash", 2, 1], ["deepseek-v4-pro", 9, 4.5], ["custom", 7, 3], ["flat", 5, 5],
+  ]) {
+    const samples = [atBeijing(2026, 12, 31, 10), atBeijing(2027, 1, 1, 10), atBeijing(2027, 1, 4, 10)]
+      .map((time, i) => ({ turn: i < 2 ? 1 : 2, step: i + 1, model, time, inputTokens: 1e6, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }));
+    assert.deepEqual(samples.map(sample => costOfStep(sample, rates)), [peak, offPeak, peak], model);
+    assert.equal(costOfTurn(samples, 1, rates).cost, peak + offPeak);
+    assert.equal(costOfSession(samples, rates).cost, 2 * peak + offPeak);
   }
 });
 
