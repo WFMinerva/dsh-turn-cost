@@ -66,10 +66,10 @@ function loadClient(localStorage, document) {
         react.readoutKey = key;
         return type(props);
       }
-      return { type, props };
+      return { type, props, key };
     },
-    jsxs(type, props) {
-      return { type, props };
+    jsxs(type, props, key) {
+      return { type, props, key };
     },
   };
   const exports = factory((name) => {
@@ -160,13 +160,14 @@ function renderBadge(outcome, quota, client = loadClient()) {
 }
 
 /** Render the real composer-dock line. `projection` stands in for `tokenUsage`. */
-function renderDock(outcome, { projection, quota, client = loadClient() } = {}) {
-  client.react.states = [outcome, quota ?? null, false];
+function renderDock(outcome, { projection, modelSelection, quota, client = loadClient(), querySessionTotals } = {}) {
+  // outcome, quota snapshot, open flag, retry tick
+  client.react.states = [outcome, quota ?? null, false, 0];
   return client.dock({
     sessionId: "redacted-session",
-    useProjection: () => projection,
+    useProjection: (key) => (key === "modelSelection" ? modelSelection : projection),
     t,
-    querySessionTotals: async () => outcome,
+    querySessionTotals: querySessionTotals ?? (async () => outcome),
     queryQuota: async () => ({ ok: true, value: quota ?? null }),
   });
 }
@@ -176,9 +177,22 @@ function makeStorage(initial = {}) {
   return { map, getItem: key => (map.has(key) ? map.get(key) : null), setItem: (key, value) => map.set(key, String(value)) };
 }
 
+/** The settings block wraps the switches and the price editor, so look deeper. */
+function findSettingsRows(node, out = []) {
+  if (node === null || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const child of node) findSettingsRows(child, out);
+    return out;
+  }
+  if (node.props?.className === "dsh-turn-cost-settings-row") {
+    out.push(node);
+    return out;
+  }
+  return findSettingsRows(node.props?.children, out);
+}
+
 function fieldInputs(client) {
-  const view = client.settings({ t });
-  const rows = view.props.children.filter(child => child?.props?.className === "dsh-turn-cost-settings-row");
+  const rows = findSettingsRows(client.settings({ t }));
   const result = {};
   for (const row of rows) {
     const group = row.props["aria-label"].replace("settings.", "");
@@ -365,7 +379,7 @@ test("an alias only renames the dock's current model", () => {
   const client = loadClient(store);
   const view = renderDock({ ok: true, value: { ...baseResult, cost: 4.97, models: ["deepseek-flash"], lastModel: "deepseek-flash" } }, { client });
   const text = textOf(view);
-  assert.match(text, /"models":"我的模型"/);
+  assert.ok(text.startsWith("我的模型 · "), text);
   assert.doesNotMatch(text, /"models":"deepseek-flash"/);
 });
 
@@ -416,25 +430,24 @@ test("real dock line renders the host figure for a priced session", () => {
     value: { cost: 4.97, inputTokens: 578_756, outputTokens: 278_308, cacheReadTokens: 163_934_720, cacheWriteTokens: 0, cacheHitRate: 0.9964820146405514, models: ["deepseek-flash"], lastModel: "deepseek-flash" },
   });
   const text = textOf(view);
-  assert.match(text, /dock\.line /);
+  assert.match(text, /^deepseek-flash · display\.amount /);
   assert.match(text, /"cost":"¥4\.97"/);
-  assert.match(text, /"models":"deepseek-flash"/);
   assert.match(text, /"cache":"99\.6%"/);
 });
 
 test("real dock line never presents the official token counts as its own figure", () => {
   const projection = { uncachedInputTokens: 578_756, outputTokens: 278_308, cacheReadTokens: 163_934_720, cacheWriteTokens: 0 };
   const failed = renderDock({ ok: false, code: "gateway/definition-unavailable", message: "withdrawn" }, { projection });
-  assert.match(textOf(failed), /^dock\.failed /);
+  assert.match(textOf(failed), /display\.error/);
   assert.match(failed.props.children[0].props.title, /^dock\.failedTitle/);
   assert.match(failed.props.children[0].props.title, /gateway\/definition-unavailable/);
 
   const unpriced = renderDock({ ok: true, value: null }, { projection });
-  assert.match(textOf(unpriced), /^dock\.unpriced /);
+  assert.match(textOf(unpriced), /display\.unpriced/);
   assert.match(unpriced.props.children[0].props.title, /^dock\.unpricedTitle/);
 
   const pending = renderDock(null, { projection });
-  assert.match(textOf(pending), /^dock\.pending /);
+  assert.match(textOf(pending), /dock\.costLoading/);
 });
 
 test("dock controls update the current session, keep quota and persist the chosen fields", () => {
@@ -464,7 +477,7 @@ test("dock controls update the current session, keep quota and persist the chose
   toggleField(client, "dock", "quota");
   assert.match(textOf(renderDock(priced, { client, quota })), /dock\.quota/);
   settingsButton(client, "display.all").props.onClick();
-  assert.match(textOf(renderDock(priced, { client })), /dock\.line/);
+  assert.match(textOf(renderDock(priced, { client })), /display\.amount \{"cost":"¥1\.25"\}/);
 });
 
 test("cost only preserves pending, unpriced and failure states even when storage is blocked", () => {
@@ -481,6 +494,36 @@ test("cost only preserves pending, unpriced and failure states even when storage
   assert.doesNotMatch(line({ ok: true, value: null }), /¥|tokens|cache/);
 });
 
+test("the dock derives the cache share from DSH's official projection buckets", () => {
+  const client = loadClient(makeStorage());
+  const view = renderDock(null, {
+    client,
+    projection: { uncachedInputTokens: 1000, cacheReadTokens: 3000, cacheWriteTokens: 0, outputTokens: 4000 },
+  });
+  // The projection names the uncached bucket `uncachedInputTokens`; reading
+  // `inputTokens` instead would count the prompt as zero and print 100%.
+  assert.match(textOf(view), /75%/);
+  assert.doesNotMatch(textOf(view), /100%/);
+});
+
+test("the dock keeps model, cost, tokens and cache in order while loading", () => {
+  const client = loadClient(makeStorage());
+  const view = renderDock(null, {
+    client,
+    projection: { uncachedInputTokens: 1000, cacheReadTokens: 3000, cacheWriteTokens: 0, outputTokens: 4000 },
+    modelSelection: { next: { provider: "probe-provider", model: "probe-model" } },
+  });
+  const text = textOf(view);
+  assert.ok(text.includes("probe-model"), "the projected model is on the first frame");
+  const iModel = text.indexOf("probe-model");
+  const iCost = text.indexOf("dock.costLoading");
+  const iTokens = text.indexOf("display.usage");
+  const iCache = text.indexOf("display.hit");
+  assert.ok(iModel >= 0 && iModel < iCost, `model before cost: ${text}`);
+  assert.ok(iCost < iTokens, `cost before tokens: ${text}`);
+  assert.ok(iTokens < iCache, `tokens before cache: ${text}`);
+});
+
 test("invalid saved fields fall back to all fields", () => {
   for (const raw of ["bad", "null", '["unknown"]']) {
     const client = loadClient({ getItem: () => raw });
@@ -493,8 +536,7 @@ test("invalid saved fields fall back to all fields", () => {
 
 test("the dock presets sit in the dock group after its five field switches", () => {
   const client = loadClient(makeStorage());
-  const view = client.settings({ t });
-  const rows = view.props.children.filter(child => child?.props?.className === "dsh-turn-cost-settings-row");
+  const rows = findSettingsRows(client.settings({ t }));
   assert.equal(rows.length, 2);
   const dock = rows[1];
   const children = dock.props.children;
@@ -743,4 +785,315 @@ test("a turn that never resolves stops pretending after the last retry", () => {
   client.react.states = [answeredNull, null, false, true, 3];
   assert.equal(client.badge(props), null);
   assert.match(source, /TURN_RETRY_DELAYS = \[300, 900, 2000\]/);
+});
+
+function findButtonByText(node, label) {
+  if (node === null || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findButtonByText(child, label);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (node.type === "button" && node.props?.children === label) return node;
+  return findButtonByText(node.props?.children, label);
+}
+
+function renderRateEditor(client, rows, writes) {
+  // The harness renders function components inline, so the settings block
+  // mounts the real editor; its five state slots are seeded here.
+  client.react.states = [rows, [], null, false, null, false, null];
+  return client.settings({
+    t,
+    readEffective: async () => ({ ok: true, value: { builtin: [], custom: [] } }),
+    writeRates: async (rates) => { writes.push(rates); return { ok: true, value: { ok: true } }; },
+    readModels: async () => ({ ok: true, value: { models: [] } }),
+  });
+}
+
+test("the price editor saves a CNY-only flat and tiered payload", async () => {
+  const client = loadClient(makeStorage());
+  const writes = [];
+  const rows = [
+    { id: "flat-model", mode: "flat", input: "2", cacheRead: "0.5", output: "8", peak: { input: "", cacheRead: "", output: "" }, offPeak: { input: "", cacheRead: "", output: "" } },
+    { id: "tier-model", mode: "tiered", input: "", cacheRead: "", output: "", peak: { input: "2", cacheRead: "0.04", output: "8" }, offPeak: { input: "1", cacheRead: "0.02", output: "4" } },
+  ];
+  const tree = renderRateEditor(client, rows, writes);
+  const save = findButtonByText(tree, "rates.save");
+  assert.ok(save);
+  save.props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(writes.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(writes[0])), {
+    version: 1,
+    currency: "CNY",
+    models: {
+      "flat-model": { input: 2, cacheRead: 0.5, output: 8 },
+      "tier-model": { peak: { input: 2, cacheRead: 0.04, output: 8 }, offPeak: { input: 1, cacheRead: 0.02, output: 4 } },
+    },
+  });
+});
+
+test("the price editor blocks a tiered row whose off-peak bucket is empty", () => {
+  const client = loadClient(makeStorage());
+  const writes = [];
+  const rows = [
+    { id: "tier-model", mode: "tiered", input: "", cacheRead: "", output: "", peak: { input: "2", cacheRead: "", output: "" }, offPeak: { input: "", cacheRead: "", output: "" } },
+  ];
+  const tree = renderRateEditor(client, rows, writes);
+  client.react.stateCalls = [];
+  findButtonByText(tree, "rates.save").props.onClick();
+  assert.equal(writes.length, 0);
+  assert.match(JSON.stringify(client.react.stateCalls), /rates\.needBothTiers/);
+});
+
+test("reading the session models says so at once and disables the buttons", async () => {
+  const client = loadClient(makeStorage());
+  // The dock owns the "last session" the price editor borrows.
+  renderDock(null, { client });
+  let answer;
+  const pending = new Promise((resolve) => { answer = resolve; });
+  client.react.states = [[], [], null, false, null, false, null];
+  client.react.stateCalls = [];
+  const tree = client.settings({
+    t,
+    readEffective: async () => ({ ok: true, value: { builtin: [], custom: [] } }),
+    writeRates: async () => ({ ok: true, value: { ok: true } }),
+    readModels: () => pending,
+  });
+
+  const pick = findButtonByText(tree, "rates.pick");
+  pick.props.onClick();
+
+  assert.equal(client.react.stateCalls[0], true, "the picker is marked busy first");
+  assert.equal(client.react.stateCalls[1].kind, "info");
+  assert.equal(client.react.stateCalls[1].text, "rates.picking", "the click must announce the read at once");
+
+  answer({ ok: true, value: { models: [{ model: "picked-model", provider: "p", count: 3 }] } });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const seen = client.react.stateCalls.find(Array.isArray);
+  assert.equal(seen[0].id, "picked-model");
+  assert.equal(client.react.stateCalls.filter((value) => value === false).length, 1, "the busy flag is released");
+});
+
+test("a failed dock read retries by itself and recovers on a later success", async () => {
+  const client = loadClient(makeStorage());
+  const failed = { ok: false, code: "transport", message: "host reloading" };
+  const succeeded = { ok: true, value: { ...baseResult, cost: 1.25, models: ["m"], lastModel: "m" } };
+  let calls = 0;
+  renderDock(null, {
+    client,
+    querySessionTotals: async () => {
+      calls += 1;
+      return calls === 1 ? failed : succeeded;
+    },
+  });
+  client.flushEffects();
+  assert.equal(client.runTimers(0), 1, "the first read goes out immediately");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(client.react.stateCalls.at(-1), failed);
+  assert.ok(
+    [...client.timers.values()].some((timer) => timer.delay === 1000),
+    "a failed read schedules the first bounded retry",
+  );
+
+  client.runTimers(1000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.equal(client.react.stateCalls.at(-1), succeeded, "the retry's success replaces the failed outcome");
+  assert.equal(
+    [...client.timers.values()].some((timer) => timer.delay === 3000),
+    false,
+    "no further retry is armed after a success",
+  );
+});
+
+test("the dock stops after three retries and the failure stays clickable", async () => {
+  const client = loadClient(makeStorage());
+  const failed = { ok: false, code: "transport", message: "gone" };
+  let calls = 0;
+  renderDock(null, { client, querySessionTotals: async () => { calls += 1; return failed; } });
+  client.flushEffects();
+  client.runTimers(0);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  for (const delay of [1000, 3000, 8000]) {
+    assert.equal(client.runTimers(delay), 1, `retry after ${delay} ms`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(calls, 4, "the initial read plus three retries");
+  assert.equal(client.timers.size, 0, "no retry is left armed after the last failure");
+
+  const failedView = renderDock(failed, {
+    client,
+    projection: { uncachedInputTokens: 1000, cacheReadTokens: 3000, cacheWriteTokens: 0, outputTokens: 4000 },
+  });
+  const button = firstButton(failedView);
+  assert.ok(button, "the failed readout is still a button, not a dead span");
+  assert.match(button.props.className, /dtc-pill/);
+  assert.match(button.props.title, /^dock\.failedTitle/);
+  client.react.stateCalls.length = 0;
+  button.props.onClick();
+  assert.deepEqual(client.react.stateCalls, [1], "a click bumps the retry tick");
+  assert.match(source, /\[sessionId, stamp, querySessionTotals, pricing, retryTick\]/, "the tick must re-run the read effect");
+});
+
+test("a rejected dock request is reported as a failure and retried", async () => {
+  const client = loadClient(makeStorage());
+  let calls = 0;
+  renderDock(null, {
+    client,
+    querySessionTotals: async () => {
+      calls += 1;
+      throw new Error("connection dropped");
+    },
+  });
+  client.flushEffects();
+  client.runTimers(0);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  const outcome = client.react.stateCalls.at(-1);
+  assert.equal(outcome.ok, false, "a rejection must surface as a failure outcome, not stay pending forever");
+  assert.match(String(outcome.message), /connection dropped/);
+  assert.ok([...client.timers.values()].some((timer) => timer.delay === 1000), "a rejection schedules the retry too");
+});
+
+function findNodeByClass(node, className) {
+  if (node === null || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findNodeByClass(child, className);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (node.props?.className === className) return node;
+  return findNodeByClass(node.props?.children, className);
+}
+
+test("the seen-model chips merge the same model name from several providers", async () => {
+  const client = loadClient(makeStorage());
+  renderDock(null, { client }); // the dock owns the session the editor borrows
+  client.react.states = [[], [], null, false, null, false, null];
+  client.react.stateCalls = [];
+  const tree = client.settings({
+    t,
+    readEffective: async () => ({ ok: true, value: { builtin: [], custom: [] } }),
+    writeRates: async () => ({ ok: true, value: { ok: true } }),
+    readModels: async () => ({ ok: true, value: { models: [
+      { model: "deepseek-flash", provider: "deepseek-account", count: 129 },
+      { model: "deepseek-flash", provider: "qwenwork", count: 19 },
+      { model: "deepseek-v4.1-flash-1214", provider: "custom-maas-api-antdigital", count: 417 },
+      { model: "deepseek-v4.1-flash-1214", provider: "tokenrhythm", count: 13 },
+      { model: "SCNet-Max", provider: "scnet", count: 476 },
+    ] } }),
+  });
+  findButtonByText(tree, "rates.pick").props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const seen = client.react.stateCalls.find(Array.isArray);
+  assert.deepEqual(
+    Array.from(seen, (item) => item.id).sort(),
+    ["SCNet-Max", "deepseek-flash", "deepseek-v4.1-flash-1214"],
+    "one chip per model name, not one per provider",
+  );
+  const flash = seen.find((item) => item.id === "deepseek-flash");
+  assert.equal(flash.count, 148, "the counts from both providers add up");
+  assert.deepEqual(Array.from(flash.providers).sort(), ["deepseek-account", "qwenwork"]);
+  assert.equal(new Set(seen.map((item) => item.id)).size, seen.length, "no duplicate keys left");
+});
+
+test("every rate editor child carries a unique key so a new row cannot shift the rest", () => {
+  const client = loadClient(makeStorage());
+  const seen = [
+    { id: "deepseek-flash", provider: "deepseek-account", count: 129, providers: ["deepseek-account", "qwenwork"] },
+    { id: "GLM-5.3-Flash", provider: "scnet", count: 53, providers: ["scnet"] },
+  ];
+  client.react.states = [[], [], null, false, seen, false, null];
+  const tree = client.settings({
+    t,
+    readEffective: async () => ({ ok: true, value: { builtin: [], custom: [] } }),
+    writeRates: async () => ({ ok: true, value: { ok: true } }),
+    readModels: async () => ({ ok: true, value: { models: [] } }),
+  });
+  const root = findNodeByClass(tree, "dtc-settings");
+  assert.ok(root, "the editor root must be rendered");
+  const children = root.props.children.filter((child) => child !== null && child !== undefined);
+  const keys = children.map((child) => child.key);
+  assert.ok(keys.every((key) => typeof key === "string" && key.length > 0), `every child needs a key: ${JSON.stringify(keys)}`);
+  assert.equal(new Set(keys).size, keys.length, "the keys must be unique");
+  const chips = findNodeByClass(tree, "dtc-chips");
+  assert.deepEqual(chips.props.children.map((chip) => chip.key), ["deepseek-flash", "GLM-5.3-Flash"]);
+});
+
+test("the save button is quiet until something is edited, then green until saved", async () => {
+  const client = loadClient(makeStorage());
+  const writes = [];
+  const props = {
+    t,
+    readEffective: async () => ({ ok: true, value: { builtin: [], custom: [{ id: "m", entry: { input: 1 } }] } }),
+    writeRates: async (rates) => { writes.push(rates); return { ok: true, value: { ok: true } }; },
+    readModels: async () => ({ ok: true, value: { models: [] } }),
+  };
+  client.react.states = [null, [], null, false, null, false, null];
+  client.react.stateCalls = [];
+  client.settings(props);
+  client.flushEffects();
+  await new Promise((resolve) => setImmediate(resolve));
+  const loadedRows = client.react.stateCalls.find((value) => Array.isArray(value) && value.length > 0);
+  const savedDraft = client.react.stateCalls.find((value) => typeof value === "string");
+  assert.ok(loadedRows !== undefined && typeof savedDraft === "string", "loading records the baseline draft");
+
+  // Loaded, untouched: idle (gray) class, no green.
+  client.react.states = [loadedRows, [], null, false, null, false, savedDraft];
+  let save = findButtonByText(client.settings(props), "rates.save");
+  assert.match(save.props.className, /dtc-btn--idle/);
+  assert.doesNotMatch(save.props.className, /dtc-btn--primary/);
+
+  // Edited one value, not saved: turns green right away.
+  const editedRows = loadedRows.map((row) => ({ ...row, input: "2" }));
+  client.react.states = [editedRows, [], null, false, null, false, savedDraft];
+  save = findButtonByText(client.settings(props), "rates.save");
+  assert.match(save.props.className, /dtc-btn--primary/, "an unsaved edit highlights the save button");
+
+  // Save succeeds: the new draft becomes the baseline and the button goes gray again.
+  client.react.stateCalls.length = 0;
+  save.props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(writes.length, 1);
+  const newDraft = client.react.stateCalls.find((value) => typeof value === "string" && value !== savedDraft);
+  assert.ok(newDraft !== undefined, "a successful save stores the new baseline");
+  client.react.states = [editedRows, [], null, false, null, false, newDraft];
+  save = findButtonByText(client.settings(props), "rates.save");
+  assert.match(save.props.className, /dtc-btn--idle/, "after saving the button is quiet again");
+  assert.doesNotMatch(save.props.className, /dtc-btn--primary/);
+});
+
+test("the model picker reuses the names the dock's sessionTotals reply already carried", async () => {
+  const client = loadClient(makeStorage());
+  const totals = { ok: true, value: { ...baseResult, cost: 1.25, models: ["deepseek-flash", "GLM-5.3-Flash"], lastModel: "deepseek-flash" } };
+  renderDock(totals, { client });
+  client.flushEffects();
+  client.runTimers(0);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  let calls = 0;
+  client.react.states = [[], [], null, false, null, false, null];
+  client.react.stateCalls = [];
+  const tree = client.settings({
+    t,
+    readEffective: async () => ({ ok: true, value: { builtin: [], custom: [] } }),
+    writeRates: async () => ({ ok: true, value: { ok: true } }),
+    readModels: async () => { calls += 1; return { ok: true, value: { models: [] } }; },
+  });
+  findButtonByText(tree, "rates.pick").props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(calls, 0, "no modelsSeen RPC when the dock already reported the model names");
+  assert.equal(client.react.stateCalls.includes(true), false, "no loading state is shown for the instant list");
+  const seen = client.react.stateCalls.find(Array.isArray);
+  assert.deepEqual(Array.from(seen, (item) => item.id), ["deepseek-flash", "GLM-5.3-Flash"]);
 });

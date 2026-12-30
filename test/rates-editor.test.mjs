@@ -1,0 +1,199 @@
+/** Host-side price editor contract: validation, write, hot reload and model lookup. */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TurnCostService } from "../lib/index.js";
+
+function makeService(events = []) {
+  const ctx = {
+    reflect: { provide() { return () => {}; } },
+    effect() {},
+    on() { return () => {}; },
+    get(key) {
+      if (key !== "sessionQuery") return undefined;
+      return { async readSession() { return { events }; } };
+    },
+    logger() { return { warn() {}, info() {}, error() {}, debug() {} }; },
+    sessions: { get() { return undefined; }, list() { return []; } },
+  };
+  return new TurnCostService(ctx, {});
+}
+
+function tempEditor(t) {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-rates-editor-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "turn-cost-rates.json");
+  return file;
+}
+
+let seq = 0;
+function event(type, time, data) { seq += 1; return { type, seq, time, data }; }
+function header(time, model, provider = "deepseek-official") {
+  return event("request/header", time, { header: { config: { provider, model } }, reason: "initial" });
+}
+function message(turn, step, time, model, inputTokens = 1_000_000, outputTokens = 0) {
+  return event("assistant/message", time, {
+    turn, step, stream: [],
+    message: { id: `m-${turn}-${step}`, role: "assistant" },
+    usage: { inputTokens, outputTokens, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  });
+}
+
+test("ratesWrite stores flat CNY prices and the next query uses them", async (t) => {
+  const service = makeService([header(100, "my-model"), message(1, 1, 1000, "my-model")]);
+  service.editorRatesFile = tempEditor(t);
+  service.reloadRates();
+  const before = await service.query({ sessionId: "s1", turn: 1 });
+  assert.equal(before.unpriced, 1);
+  assert.equal(before.cost, 0);
+
+  const result = await service.ratesWrite({ rates: { version: 1, currency: "CNY", models: {
+    "my-model": { input: 2.5, cacheRead: 0.25, output: 10 },
+  } } });
+  assert.deepEqual(result, { ok: true });
+  assert.equal(service.rates.models["my-model"].input, 2.5);
+  const saved = JSON.parse(readFileSync(service.editorRatesFile, "utf8"));
+  assert.deepEqual(saved, { version: 1, currency: "CNY", models: { "my-model": { input: 2.5, cacheRead: 0.25, output: 10 } } });
+
+  const after = await service.query({ sessionId: "s1", turn: 1 });
+  assert.equal(after.priced, 1);
+  assert.equal(after.unpriced, 0);
+  assert.equal(after.cost, 2.5);
+});
+
+test("ratesWrite rejects a tiered entry with only one tier filled", async (t) => {
+  const service = makeService();
+  service.editorRatesFile = tempEditor(t);
+  service.reloadRates();
+  for (const entry of [{ peak: { input: 1, output: 2 } }, { offPeak: { input: 1 } }, { peak: {}, offPeak: { input: 1 } }]) {
+    const result = await service.ratesWrite({ rates: { version: 1, currency: "CNY", models: { m: entry } } });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /peak|offPeak|price/);
+  }
+  const result = await service.ratesWrite({ rates: { version: 1, currency: "CNY", models: {
+    m: { peak: { input: 1, output: 2 }, offPeak: { input: 0.5, output: 1 } },
+  } } });
+  assert.deepEqual(result, { ok: true });
+  assert.deepEqual(service.rates.models.m.offPeak, { input: 0.5, output: 1 });
+});
+
+test("ratesWrite rejects bad ids and negative/non-numeric prices", async (t) => {
+  const service = makeService();
+  service.editorRatesFile = tempEditor(t);
+  service.reloadRates();
+  const protoRates = JSON.parse('{"version":1,"currency":"CNY","models":{"__proto__":{"input":1}}}');
+  assert.equal((await service.ratesWrite({ rates: protoRates })).ok, false);
+  const bad = [
+    { models: { "/leading": { input: 1 } } },
+    { models: { "m": { input: -1 } } },
+    { models: { "m": { input: "1" } } },
+    { models: { "m": {} } },
+  ];
+  for (const rates of bad) {
+    const result = await service.ratesWrite({ rates });
+    assert.equal(result.ok, false);
+  }
+});
+
+test("ratesEffective lists built-ins and the saved custom entries; ratesRead returns the parsed file", async (t) => {
+  const service = makeService();
+  service.editorRatesFile = tempEditor(t);
+  service.reloadRates();
+  const empty = await service.ratesEffective({});
+  assert.ok(empty.builtin.length > 0);
+  assert.deepEqual(empty.custom, []);
+  assert.equal(await service.ratesRead({}), null);
+  await service.ratesWrite({ rates: { version: 1, currency: "CNY", models: { x: { input: 1 } } } });
+  const after = await service.ratesEffective({});
+  assert.deepEqual(after.custom, [{ id: "x", entry: { input: 1 } }]);
+  assert.equal((await service.ratesRead({})).models.x.input, 1);
+});
+
+test("modelsSeen returns distinct provider/model pairs, most used first", async () => {
+  const events = [
+    header(100, "model-a"), message(1, 1, 1000, "model-a"), message(1, 2, 2000, "model-a"),
+    header(3000, "model-b", "provider-b"), message(2, 1, 4000, "model-b"),
+  ];
+  const seen = await makeService(events).modelsSeen({ sessionId: "s1" });
+  assert.deepEqual(seen.models, [
+    { model: "model-a", provider: "deepseek-official", count: 2 },
+    { model: "model-b", provider: "provider-b", count: 1 },
+  ]);
+  assert.equal(await makeService(events).modelsSeen({ sessionId: "../bad" }), null);
+});
+
+test("ratesWrite keeps other top-level fields such as fx, quota and aliases", async (t) => {
+  const service = makeService();
+  service.editorRatesFile = tempEditor(t);
+  const original = {
+    version: 1,
+    currency: "CNY",
+    models: { old: { input: 9 } },
+    fx: { USD: 7.2 },
+    quota: { routes: { custom: { kind: "kimi-usages" } } },
+    aliases: { "old-alias": "old" },
+    futureField: { keep: true },
+  };
+  writeFileSync(service.editorRatesFile, JSON.stringify(original, null, 2), "utf8");
+  service.reloadRates();
+
+  const result = await service.ratesWrite({ rates: { version: 1, currency: "CNY", models: { fresh: { input: 2 } } } });
+  assert.deepEqual(result, { ok: true });
+  const saved = JSON.parse(readFileSync(service.editorRatesFile, "utf8"));
+  assert.deepEqual(saved, {
+    version: 1,
+    currency: "CNY",
+    models: { fresh: { input: 2 } },
+    fx: { USD: 7.2 },
+    quota: { routes: { custom: { kind: "kimi-usages" } } },
+    aliases: { "old-alias": "old" },
+    futureField: { keep: true },
+  });
+  // The live table follows the saved models while keeping the preserved alias.
+  assert.equal(service.rates.models.fresh.input, 2);
+  assert.equal(service.rates.models.old, undefined);
+  assert.equal(service.rates.aliases["old-alias"], "old");
+});
+
+test("ratesWrite replaces an unreadable overlay with a fresh valid file", async (t) => {
+  const service = makeService();
+  service.editorRatesFile = tempEditor(t);
+  writeFileSync(service.editorRatesFile, "{ not json", "utf8");
+  service.reloadRates();
+  const result = await service.ratesWrite({ rates: { version: 1, currency: "CNY", models: { x: { input: 1 } } } });
+  assert.deepEqual(result, { ok: true });
+  assert.deepEqual(JSON.parse(readFileSync(service.editorRatesFile, "utf8")), {
+    version: 1,
+    currency: "CNY",
+    models: { x: { input: 1 } },
+  });
+});
+
+test("ratesWrite keeps the session-fold cache and re-prices from it", async (t) => {
+  const events = [header(100, "my-model"), message(1, 1, 1000, "my-model")];
+  const service = makeService(events);
+  service.editorRatesFile = tempEditor(t);
+  service.reloadRates();
+  // A live session with a stable length: the fold cache is valid by liveSeq.
+  service.ctx.sessions.get = () => ({ seq: events.length });
+  let reads = 0;
+  service.ctx.get = (key) => key === "sessionQuery"
+    ? { async readSession() { reads += 1; return { events }; } }
+    : undefined;
+
+  const before = await service.sessionTotals({ sessionId: "s1" });
+  assert.equal(before.unpriced, 1);
+  assert.equal(reads, 1);
+
+  const result = await service.ratesWrite({ rates: { version: 1, currency: "CNY", models: { "my-model": { input: 2.5 } } } });
+  assert.deepEqual(result, { ok: true });
+  assert.equal(service.cache.has("s1"), true, "saving a price must not drop the folded usage");
+
+  const after = await service.sessionTotals({ sessionId: "s1" });
+  assert.equal(reads, 1, "the priced query reuses the cached fold instead of reading the log again");
+  assert.equal(after.priced, 1);
+  assert.equal(after.unpriced, 0);
+  assert.equal(after.cost, 2.5);
+});

@@ -162,3 +162,21 @@ test("scoped quota reads share platform work across callers and keep the existin
   await Promise.all([read("qwen-token-plan-cn"), read("qwen-token-plan-cn")]);
   assert.deepEqual([kimi, qwen], [2, 2]);
 });
+
+test("the fold cache holds at most 16 sessions and evicts the least recently used", async () => {
+  const { service, state } = makeService(log(2));
+  const total = (sessionId) => service.sessionTotals({ sessionId });
+  for (let i = 1; i <= 16; i += 1) await total(`cache-session-${i}`);
+  assert.equal(service.cache.size, 16);
+
+  // Using the oldest entry again makes it the most recently used.
+  const readsBefore = state.reads;
+  await total("cache-session-1");
+  assert.ok(state.reads > readsBefore, "a cached historical read still goes through the signature check");
+
+  await total("cache-session-17");
+  assert.equal(service.cache.size, 16, "the cache never grows past the cap");
+  assert.equal(service.cache.has("cache-session-1"), true, "a recently used session survives");
+  assert.equal(service.cache.has("cache-session-2"), false, "the least recently used session is dropped");
+  assert.equal(service.cache.has("cache-session-17"), true, "the newest session is kept");
+});

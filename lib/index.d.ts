@@ -96,6 +96,62 @@ export interface QuotaSnapshot {
   routes: Record<string, QuotaRouteResult>;
 }
 
+/** CNY per-million-token prices for one flat or peak/off-peak bucket. */
+export interface TurnCostRatePrices {
+  input?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  output?: number;
+}
+
+/** One editable rate entry: flat prices, or tiered with both peak and offPeak buckets. */
+export interface TurnCostRateEntry extends TurnCostRatePrices {
+  peak?: TurnCostRatePrices;
+  offPeak?: TurnCostRatePrices;
+  note?: string;
+}
+
+/** The editor-managed overlay file (`~/.dsh/turn-cost-rates.json`). */
+export interface TurnCostRatesFile {
+  version: 1;
+  currency: "CNY";
+  models: Record<string, TurnCostRateEntry>;
+}
+
+/** One model entry in a rates list. */
+export interface TurnCostRateListItem {
+  id: string;
+  entry: TurnCostRateEntry;
+}
+
+/** Result of `turnCost/ratesEffective`. */
+export interface TurnCostRatesEffective {
+  /** Built-in read-only DeepSeek CNY card entries. */
+  builtin: TurnCostRateListItem[];
+  /** Entries currently in the editor-managed overlay. */
+  custom: TurnCostRateListItem[];
+}
+
+/** One `(provider, model)` pair observed in a session, with how often it appeared. */
+export interface TurnCostModelSeen {
+  model: string;
+  provider: string;
+  count: number;
+}
+
+/** Result of `turnCost/modelsSeen`. */
+export interface TurnCostModelsSeen {
+  sessionId: string;
+  /** Most used first. */
+  models: TurnCostModelSeen[];
+}
+
+/** Result value of `turnCost/ratesWrite`. */
+export interface TurnCostRatesWriteResult {
+  ok: boolean;
+  error?: string;
+}
+
 /** Validated plugin configuration (`ratesPath` is optional). */
 export interface TurnCostConfig {
   /** Absolute path to a custom rate-table JSON overlaid on the built-in card. */
@@ -127,6 +183,14 @@ export declare class TurnCostService {
   sessionTotals(request: { sessionId: string }): Promise<TurnCostSessionTotals | null>;
   /** Live reading for one configured route, or all routes if routeId is omitted. */
   quota(request?: { sessionId?: string; routeId?: string }): Promise<QuotaSnapshot>;
+  /** Read the parsed editor overlay file, or null when none is saved. */
+  ratesRead(request?: Record<string, never>): Promise<TurnCostRatesFile | null>;
+  /** Validate and write the editor overlay; returns validation/IO failure in-band. */
+  ratesWrite(request: { rates: TurnCostRatesFile }): Promise<TurnCostRatesWriteResult>;
+  /** Distinct `(provider, model)` pairs a session used, most used first. */
+  modelsSeen(request: { sessionId: string }): Promise<TurnCostModelsSeen | null>;
+  /** Built-in read-only card plus the current editor overlay. */
+  ratesEffective(request?: Record<string, never>): Promise<TurnCostRatesEffective>;
 }
 
 export default TurnCostService;
