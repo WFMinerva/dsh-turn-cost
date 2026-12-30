@@ -672,6 +672,22 @@ test("the dock detail panel shows the provider above the current model", () => {
   assert.ok(text.indexOf("panel.provider") < text.indexOf("panel.modelsNow"));
 });
 
+test("the dock details never pair a selected model with the last call's provider", () => {
+  for (const next of [{ model: "B", provider: "new-route" }, { model: "A", provider: "new-route" }, { model: "B" }]) {
+    const dom = fakeDocument();
+    const client = loadClient(makeStorage(), dom.document);
+    const outcome = { ok: true, value: { ...baseResult, models: ["A"], lastModel: "A", lastProvider: "old-route" } };
+    const button = firstButton(renderDock(outcome, { client, modelSelection: { next } }));
+    button.props.ref.current = dom.document.createElement("button");
+    button.props.onClick();
+    const text = domText(dom.document.body.children[0]);
+    assert.doesNotMatch(text, /old-route/);
+    assert.match(text, new RegExp(`panel\\.modelsNow[ |]+${next.model}`));
+    if (next.provider) assert.match(text, /panel\.provider[ |]+new-route/);
+    else assert.doesNotMatch(text, /panel\.provider/);
+  }
+});
+
 test("the turn detail panel follows scrolling, hides off screen and cleans up on close", () => {
   const dom = fakeDocument();
   const client = loadClient(makeStorage(), dom.document);
@@ -833,6 +849,81 @@ test("the price editor saves a CNY-only flat and tiered payload", async () => {
       "tier-model": { peak: { input: 2, cacheRead: 0.04, output: 8 }, offPeak: { input: 1, cacheRead: 0.02, output: 4 } },
     },
   });
+});
+
+test("the editor blocks writes and row creation on failed reads and offers a retry", async () => {
+  for (const reply of [{ ok: false, code: "offline" }, { ok: true, value: { error: "invalid file" } },
+    { ok: true, value: null }, { ok: true, value: { custom: [] } }]) {
+    const client = loadClient(makeStorage());
+    const props = { t, readEffective: async () => reply, writeRates: () => assert.fail("unexpected save") };
+    const render = (rows, status) => {
+      client.react.states = [rows, [], status, false, null, false, null, 0];
+      return client.settings(props);
+    };
+    const pending = render(null, null);
+    assert.equal(findButtonByText(pending, "rates.add").props.disabled, true);
+    client.flushEffects();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(client.react.stateCalls[0], null, "never publish a writable empty table");
+    const error = client.react.stateCalls.find((v) => v?.kind === "error");
+    assert.match(error.text, /rates\.loadFailed/);
+    const failed = render(null, error);
+    client.react.stateCalls.length = 0;
+    for (const label of ["rates.add", "rates.addTiered", "rates.pick", "rates.save"]) {
+      const button = findButtonByText(failed, label);
+      assert.equal(button.props.disabled, true);
+      button.props.onClick();
+    }
+    assert.deepEqual(client.react.stateCalls, []);
+    findButtonByText(failed, "rates.retry").props.onClick();
+    assert.ok(client.react.stateCalls.includes(1));
+  }
+});
+
+test("duplicate trimmed ids are rejected across price modes; scoped ids and case stay distinct", () => {
+  const client = loadClient(makeStorage());
+  const writes = [];
+  const flat = { mode: "flat", id: "model", input: "1" };
+  const tiered = { mode: "tiered", id: " model ", peak: { output: "4" }, offPeak: { output: "2" } };
+  findButtonByText(renderRateEditor(client, [flat, tiered], writes), "rates.save").props.onClick();
+  assert.equal(writes.length, 0);
+  assert.match(JSON.stringify(client.react.stateCalls), /rates\.duplicate.*model/);
+  const rows = [flat, { ...tiered, id: "provider/model" }, { ...flat, id: "Model" }];
+  findButtonByText(renderRateEditor(client, rows, writes), "rates.save").props.onClick();
+  assert.deepEqual(Object.keys(writes[0].models), ["model", "provider/model", "Model"]);
+});
+
+test("cache-write-only prices survive loading, renaming and saving, even at zero", async () => {
+  const client = loadClient(makeStorage());
+  const custom = [
+    { id: "A", entry: { cacheWrite: 6 } },
+    { id: "B", entry: { peak: { cacheWrite: 0 }, offPeak: { cacheWrite: 2 } } },
+  ];
+  const writes = [];
+  const props = {
+    t, readEffective: async () => ({ ok: true, value: { custom, revision: "r1" } }),
+    writeRates: async (rates, revision, sourceIds) => {
+      writes.push({ rates, revision, sourceIds });
+      return { ok: true, value: { ok: true, revision: "r2" } };
+    },
+  };
+  const refs = [{ current: null }, { current: 0 }];
+  let index = 0;
+  client.react.useRef = () => refs[index++];
+  client.react.states = [null, [], null, false, null, false, null];
+  client.settings(props);
+  client.flushEffects();
+  await new Promise((resolve) => setImmediate(resolve));
+  const rows = client.react.stateCalls.find((v) => Array.isArray(v) && v.length === 2);
+  index = 0;
+  client.react.states = [[{ ...rows[0], id: "new" }, rows[1]], [], null, false, null, false, null];
+  findButtonByText(client.settings(props), "rates.save").props.onClick();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [{
+    rates: { version: 1, currency: "CNY", models: { new: custom[0].entry, B: custom[1].entry } },
+    revision: "r1", sourceIds: { new: "A", B: "B" },
+  }]);
+  assert.equal(refs[0].current, "r2");
 });
 
 test("the price editor blocks a tiered row whose off-peak bucket is empty", () => {
@@ -1034,7 +1125,7 @@ test("the save button is quiet until something is edited, then green until saved
   const writes = [];
   const props = {
     t,
-    readEffective: async () => ({ ok: true, value: { builtin: [], custom: [{ id: "m", entry: { input: 1 } }] } }),
+    readEffective: async () => ({ ok: true, value: { builtin: [], custom: [{ id: "m", entry: { input: 1 } }], revision: "r1" } }),
     writeRates: async (rates) => { writes.push(rates); return { ok: true, value: { ok: true } }; },
     readModels: async () => ({ ok: true, value: { models: [] } }),
   };

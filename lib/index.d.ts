@@ -126,6 +126,8 @@ export interface TurnCostRateListItem {
 
 /** Result of `turnCost/ratesEffective`. */
 export interface TurnCostRatesEffective {
+  /** Send back on save to protect edits made in another window. */
+  revision: string;
   /** Built-in read-only DeepSeek CNY card entries. */
   builtin: TurnCostRateListItem[];
   /** Entries currently in the editor-managed overlay. */
@@ -150,6 +152,7 @@ export interface TurnCostModelsSeen {
 export interface TurnCostRatesWriteResult {
   ok: boolean;
   error?: string;
+  revision?: string;
 }
 
 /** Validated plugin configuration (`ratesPath` is optional). */
@@ -186,11 +189,16 @@ export declare class TurnCostService {
   /** Read the parsed editor overlay file, or null when none is saved. */
   ratesRead(request?: Record<string, never>): Promise<TurnCostRatesFile | null>;
   /** Validate and write the editor overlay; returns validation/IO failure in-band. */
-  ratesWrite(request: { rates: TurnCostRatesFile }): Promise<TurnCostRatesWriteResult>;
+  ratesWrite(request: {
+    rates: TurnCostRatesFile;
+    revision?: string;
+    /** Original model id for each edited row, null for new rows. */
+    sourceIds?: Record<string, string | null>;
+  }): Promise<TurnCostRatesWriteResult>;
   /** Distinct `(provider, model)` pairs a session used, most used first. */
   modelsSeen(request: { sessionId: string }): Promise<TurnCostModelsSeen | null>;
   /** Built-in read-only card plus the current editor overlay. */
-  ratesEffective(request?: Record<string, never>): Promise<TurnCostRatesEffective>;
+  ratesEffective(request?: Record<string, never>): Promise<TurnCostRatesEffective | { error: string }>;
 }
 
 export default TurnCostService;

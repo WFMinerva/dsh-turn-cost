@@ -157,18 +157,62 @@ test("ratesWrite keeps other top-level fields such as fx, quota and aliases", as
   assert.equal(service.rates.aliases["old-alias"], "old");
 });
 
-test("ratesWrite replaces an unreadable overlay with a fresh valid file", async (t) => {
+test("only a missing overlay starts empty; invalid files survive both reads and writes", async (t) => {
   const service = makeService();
   service.editorRatesFile = tempEditor(t);
-  writeFileSync(service.editorRatesFile, "{ not json", "utf8");
+  const { revision } = await service.ratesEffective();
+  for (const raw of ["{ not json", "", "null", "[]", '{"models":[]}', '{"models":{"x":null}}',
+    '{"models":{"x":{"input":"2"}}}', '{"version":2}', '{"currency":"USD"}']) {
+    writeFileSync(service.editorRatesFile, raw);
+    assert.ok((await service.ratesEffective()).error);
+    await assert.rejects(service.ratesRead());
+    const result = await service.ratesWrite({ revision, rates: { models: {} } });
+    assert.equal(result.ok, false);
+    assert.equal(readFileSync(service.editorRatesFile, "utf8"), raw);
+  }
+});
+
+test("editing B keeps A's cache write charge, history and metadata; clearing and deleting are intentional", async (t) => {
+  const step = message(1, 1, 1000, "A", 0);
+  step.data.usage.cacheWriteTokens = 1_000_000;
+  const service = makeService([header(100, "A"), step]);
+  service.editorRatesFile = tempEditor(t);
+  const A = { input: 1, cacheWrite: 6, note: "保留", history: [{ before: 500, input: 4 }], extra: { custom: 1 } };
+  const B = { peak: { input: 1, cacheWrite: 4, output: 2, unit: "test" }, offPeak: { cacheWrite: 0, output: 1 } };
+  writeFileSync(service.editorRatesFile, JSON.stringify({ models: { A, B, old: { input: 2 } } }));
   service.reloadRates();
-  const result = await service.ratesWrite({ rates: { version: 1, currency: "CNY", models: { x: { input: 1 } } } });
-  assert.deepEqual(result, { ok: true });
-  assert.deepEqual(JSON.parse(readFileSync(service.editorRatesFile, "utf8")), {
-    version: 1,
-    currency: "CNY",
-    models: { x: { input: 1 } },
+  const charge = async () => (await service.sessionTotals({ sessionId: "s1" })).cost;
+  assert.equal(await charge(), 6);
+  const result = await service.ratesWrite({ rates: { models: {
+    A: { input: 1 }, B: { peak: { output: 3 }, offPeak: { output: 1 } },
+  } } });
+  assert.equal(result.ok, true);
+  assert.equal(await charge(), 6);
+  assert.deepEqual((await service.ratesRead()).models, {
+    A, B: { peak: { cacheWrite: 4, output: 3, unit: "test" }, offPeak: B.offPeak },
   });
+});
+
+test("renaming a row moves its hidden fields, and stale editors cannot overwrite other model edits", async (t) => {
+  const service = makeService();
+  service.editorRatesFile = tempEditor(t);
+  const file = service.editorRatesFile;
+  const original = { models: { a: { cacheWrite: 2, input: 1, note: "original" } } };
+  writeFileSync(file, JSON.stringify(original));
+  const { revision } = await service.ratesEffective();
+  writeFileSync(file, JSON.stringify({ ...original, aliases: { alias: "b" } }));
+  const rates = { models: { b: { input: 2 }, a: { output: 4 } } };
+  const saved = await service.ratesWrite({ rates, revision, sourceIds: { b: "a", a: null } });
+  assert.equal(saved.ok, true);
+  assert.notEqual(saved.revision, revision);
+  assert.equal((await service.ratesEffective()).revision, saved.revision);
+  const before = readFileSync(file, "utf8");
+  assert.deepEqual(JSON.parse(before), {
+    version: 1, currency: "CNY", aliases: { alias: "b" },
+    models: { b: { cacheWrite: 2, input: 2, note: "original" }, a: { output: 4 } },
+  });
+  assert.deepEqual(await service.ratesWrite({ revision, rates: { models: {} } }), { ok: false, error: "rates-changed" });
+  assert.equal(readFileSync(file, "utf8"), before);
 });
 
 test("ratesWrite keeps the session-fold cache and re-prices from it", async (t) => {
