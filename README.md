@@ -6,11 +6,11 @@
 
 A DeepSeek Harness web plugin for per-turn and session cost estimates, token usage, output speed, cache hits and subscription quotas. Choose what to show and click a readout for details.
 
-[安装](#安装) · [显示设置](#显示设置) · [计费口径](#计费口径与边界) · [自定义费率表](#自定义费率表) · [贡献者](#contributors)
+[安装](#安装) · [显示设置](#显示设置) · [应用内价格编辑器](#应用内价格编辑器) · [计费口径](#计费口径与边界) · [自定义费率表](#自定义费率表) · [贡献者](#contributors)
 
 ## 查看用量
 
-**点击 AI 回复下方的读数**，查看这一轮的输入、输出、缓存、速度和请求次数。**点击输入框下方的会话读数**，查看累计费用、最近使用的模型、提供方和历史模型。按 Esc 或点击面板外部即可关闭。
+**点击 AI 回复下方的读数**，查看这一轮的输入、输出、缓存、速度和请求次数。**点击输入框下方的会话读数**，查看累计费用、当前选择的模型和提供方，以及用过的其他模型。没有当前选择时，显示最近一次调用的模型和提供方。按 Esc 或点击面板外部即可关闭。
 
 <img src="assets/screenshots/details.png" width="732" alt="左侧为第 3 轮明细，9200 token、150 tok/s。右侧为会话明细，显示累计费用与模型别名输入框。">
 
@@ -34,6 +34,21 @@ A DeepSeek Harness web plugin for per-turn and session cost estimates, token usa
 
 每一步从首个有效 token 开始计时，直到助手消息完成。将有有效计时和输出量的步骤合在一起，用总输出 token 数除以总解码秒数。等待首个 token 和执行工具的时间不计入。缺少有效数据时隐藏速度，极小的正值显示为 `<0.1 tok/s`。
 
+## 应用内价格编辑器
+
+在 **设置 → 通用设置 → 本轮与底栏显示 · dsh-turn-cost** 的下方，可以直接编辑各模型的单价，不必手写 JSON：
+
+<img src="assets/screenshots/price-editor.png" width="554" alt="上方是内置价目，下方是两个示例模型的输入、缓存读和输出单价。">
+
+- **内置 DeepSeek 价目只读展示**在上方（含峰谷分档说明）；下方是可编辑的自定义条目，保存在 `~/.dsh/turn-cost-rates.json`，叠加在内置价目与 `ratesPath` 费率表之上。
+- **「读取当前打开的会话用过的模型」**把当前会话实际用过的模型名列成标签，点击即加入费率表；同一模型名在多个来源（provider）上使用时合并为一个标签。底栏已经向宿主查询过会话统计时，名单直接复用该结果，不再重读日志。
+- **「添加峰谷模型」**的一行包含高峰与空闲两组单价，每档至少填写一项。单价单位为元 / 百万 token，留空的项目按 0 元计。
+- **点击「保存费率」后生效**。有未保存的更改时按钮变绿。保存或重命名模型时保留手写的缓存写入单价（`cacheWrite`）、备注、历史价格和文件中的 `fx`、`quota`、`aliases` 等字段。删除一行会一并删除该行的手写字段。
+- **同一模型在不同来源价格不同？** 分别填写 `<provider>/<model>`，例如 `a/model-X` 和 `b/model-X`。模型 ID 区分大小写，去掉首尾空格后重复的 ID 无法保存。
+- **读取失败？** 编辑器会禁用保存。检查文件的 JSON 格式和单价，修复后点击「重新读取费率」。如果另一个窗口已改过费率，请重新打开设置核对新价格。
+
+宿主在内存中保留最近查询的 16 个会话的用量摘要，重启后清空。摘要记录每步的 token 用量和模型。保存后按新单价重新计算，仍在内存中且用量未变的会话无需重读日志。历史会话仍会读取日志核对是否有更新。
+
 ## 计费口径与边界
 
 | 项 | 口径 |
@@ -44,7 +59,7 @@ A DeepSeek Harness web plugin for per-turn and session cost estimates, token usa
 | 计费 | Σ 各步（未缓存输入 × 单价 + 缓存读 × 单价 + 缓存写 × 单价 + 输出 × 单价） |
 | 单价 | 人民币 / 百万 token；内置 [DeepSeek 官方价目](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)，可用自定义费率表叠加 |
 | 时段 | 高峰 = 北京时间**周一至周五** 9:00–12:00、14:00–18:00，且**不含中国法定节假日**；其余时段、周末与法定节假日全天均为空闲价；跨时段的一轮按每步实际时点分别取价 |
-| 节假日 | 法定节假日按国务院当年安排（内置 2026 年安排）；**调休上班的周末仍按空闲价**；未收录的年份按普通工作日计价，属已知边界 |
+| 节假日 | 已收录国务院公布的 2026 年和 [2027 年放假安排](https://www.gov.cn/zhengce/content/202611/content_7085101.htm)。**调休上班的周末仍按空闲价**。未收录年份按星期和时段计价，工作日放假时可能高估费用 |
 | 用量来源 | 本机 dsh 会话日志中 provider 上报的 usage，按（轮, 步）折叠，同一步后到的样本覆盖先到的 |
 | 不计 | 脚本直连 API 产生的调用、其它机器上的会话、费率表里没有单价的模型 |
 
@@ -70,7 +85,7 @@ A DeepSeek Harness web plugin for per-turn and session cost estimates, token usa
 
 ## 自定义费率表
 
-内置价目只覆盖 DeepSeek 官方模型。其它模型（自部署、代理转发、按套餐计费等）用一份本机 JSON 叠加：
+也可以手动指定一份 JSON 费率表，供自部署、代理转发或按套餐计费的模型使用。同一个模型 ID 优先采用编辑器保存的条目，其次是 `ratesPath` 指定的条目，最后是内置价目。每次采用完整条目，编辑器只改自己的文件。
 
 1. 复制 [`rates.example.json`](./rates.example.json) 到本机任意位置，按各条的 `note` 说明填写；
 2. 在目标 profile 的 `cordis.patch.yml` 里给本插件加一段配置：
@@ -82,7 +97,7 @@ A DeepSeek Harness web plugin for per-turn and session cost estimates, token usa
        ratesPath: <费率表 JSON 的绝对路径>
    ```
 
-3. 重启该 profile 生效。
+3. 首次配置路径后，重启该 profile。以后手改文件时宿主会自动重载，界面已有的读数在下次查询时更新。
 
 费率表字段：
 
@@ -104,6 +119,7 @@ A DeepSeek Harness web plugin for per-turn and session cost estimates, token usa
 
 - [#8](https://github.com/WFMinerva/dsh-turn-cost/pull/8) 每轮输出速度
 - [#9](https://github.com/WFMinerva/dsh-turn-cost/pull/9) 字段开关、明细面板、模型别名和长会话读取优化
+- [#10](https://github.com/WFMinerva/dsh-turn-cost/pull/10) 应用内价格编辑器、会话模型识别、费率热加载和底栏优化
 
 欢迎在 [Issues](https://github.com/WFMinerva/dsh-turn-cost/issues) 提建议或反馈问题。提交截图或日志前，请先移除个人信息、会话内容和凭据。
 
