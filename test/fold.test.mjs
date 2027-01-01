@@ -16,6 +16,9 @@ import {
   isStatutoryHoliday,
   beijingDay,
   foldEvents,
+  foldSessionEvents,
+  readSessionEntry,
+  readSessionSamples,
   costOfStep,
   costOfTurn,
   costOfSession,
@@ -38,6 +41,7 @@ import {
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { zstdCompressSync } from "node:zlib";
 
 const atBeijing = (year, month, day, hour, minute = 0) =>
   Date.UTC(year, month - 1, day, hour - 8, minute);
@@ -240,6 +244,21 @@ test("foldEvents: header can also arrive as request/context", () => {
   assert.equal(samples[0].provider, "x");
 });
 
+test("late corrections preserve first-seen order and invalidate reused historical results", () => {
+  const row = (turn, step, id, inputTokens) => ({
+    type: "assistant/message", time: 50, data: { turn, step, message: { id }, usage: { inputTokens } },
+  });
+  const list = [row(1, 1, "a", 1), row(1, 2, "b", 2), row(2, 1, "c", 3)];
+  const previous = foldSessionEvents(list, { verify: true });
+  const read = () => foldSessionEvents(list, { verify: true, previous });
+  assert.equal(read(), previous);
+  list[0].data.message.id = "renamed";
+  assert.deepEqual(read().messageTurns.renamed, { turn: 1, step: 1 });
+  list.push(row(1, 1, "updated", 4), row(2, 1, "newest", 5));
+  assert.deepEqual(read().samples.map(s => s.inputTokens), [4, 2, 5]);
+  assert.deepEqual(foldEvents(list), read().samples);
+});
+
 test("costOfStep: peak vs off-peak at official CNY rates", () => {
   const base = { model: "deepseek-v4-pro", turn: 1, step: 1, inputTokens: 1e6, cacheReadTokens: 0, outputTokens: 0, cacheWriteTokens: 0 };
   // peak input 9.0 yuan / 1M
@@ -336,6 +355,28 @@ test("effectiveRateEntry: history picks the newest generation, current card othe
   assert.equal(effectiveRateEntry(undefined, 0), undefined);
 });
 
+test("two price changes preserve every historical period regardless of file order", () => {
+  const first = atBeijing(2027, 1, 1, 0);
+  const second = atBeijing(2027, 1, 4, 0);
+  const original = { before: first, input: 1 };
+  const middle = { before: second, peak: { input: 4 }, offPeak: { input: 2 } };
+  const times = [first - 1, first, second - 1, second];
+  const samples = times.map((time) => ({
+    time, model: "custom", inputTokens: 1e6, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+  }));
+  for (const history of [[original, middle], [middle, original]]) {
+    const rates = { models: { custom: { input: 3, history } } };
+    assert.deepEqual(samples.map((s) => costOfStep(s, rates)), [1, 2, 2, 3]);
+    assert.equal(costOfSession(samples, rates).cost, 8);
+  }
+});
+
+test("a non-finite timestamp cannot select an off-peak price", () => {
+  for (const time of [NaN, Infinity, -Infinity]) {
+    assert.equal(costOfStep({ time, model: "deepseek-flash", inputTokens: 1e6 }), null);
+  }
+});
+
 test("flash repricing: a custom flat entry still overrides the built-in history", () => {
   const rates = mergeRates(builtinRates(), { models: { "deepseek-v4-flash": { input: 0, cacheRead: 0, output: 0, note: "subscription" } } });
   const sample = { model: "deepseek-v4-flash", time: atBeijing(2026, 9, 10, 15), turn: 1, step: 1, inputTokens: 1e6, cacheReadTokens: 0, outputTokens: 0, cacheWriteTokens: 0 };
@@ -384,6 +425,8 @@ test("resolveRateEntry: prototype names never resolve (own-key guarded)", () => 
 test("findSessionFile: rejects traversal session ids and stays inside the root", async () => {
   assert.equal(isValidSessionId("session-0283766c-a4c7"), true);
   assert.equal(isValidSessionId("../escape"), false);
+  assert.equal(isValidSessionId("."), false);
+  assert.equal(isValidSessionId(".."), false);
   assert.equal(isValidSessionId("a/b"), false);
   assert.equal(isValidSessionId(""), false);
   assert.equal(isValidSessionId(undefined), false);
@@ -549,6 +592,7 @@ test("pickSessionLogName: prefers the highest generation and ignores non-log fil
     await writeFile(join(junk, "session.jsonl"), "x"); // uncompressed legacy — not matched
     await writeFile(join(junk, "session.v0.jsonl.zstd"), "x"); // v0 is spelled bare
     assert.equal(await pickSessionLogName(junk), undefined);
+    assert.equal(await pickSessionLogName(junk, ""), "session.jsonl");
 
     assert.equal(await pickSessionLogName(join(root, "does-not-exist")), undefined);
   } finally {
@@ -582,6 +626,36 @@ test("findSessionFile/listSessions: see v3-only sessions and prefer v3 in a migr
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("both disk readers preserve split JSONL records, UTF-8 and their distinct signatures", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "dsh-turn-cost-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, "ws", "s1");
+  await mkdir(dir, { recursive: true });
+  const events = [
+    { type: "session/title", seq: 7, data: { title: "跨年" } },
+    { type: "request/context", seq: 2, data: { model: "deepseek-flash" } },
+    { type: "assistant/message", seq: 3, data: { message: { id: "a" }, turn: 1, step: 1, usage: { inputTokens: 100 } } },
+  ];
+  const records = events.map((event) => JSON.stringify(event));
+  const bytes = Buffer.from(['{"type":"session"}', "invalid", "", ...records].join("\r\n"));
+  const split = bytes.indexOf("跨") + 1;
+  const frames = [bytes.subarray(0, split), bytes.subarray(split, -9), bytes.subarray(-9)];
+  await writeFile(join(dir, "session.v3.jsonl.zstd"), Buffer.concat(frames.map((b) => zstdCompressSync(b))));
+
+  const expected = foldSessionEvents(events);
+  assert.equal(expected.signature, "sq:3:7");
+  assert.equal(expected.title, "跨年");
+  assert.deepEqual(expected.messageTurns, { a: { turn: 1, step: 1 } });
+  assert.equal(expected.samples[0].inputTokens, 100);
+  assert.deepEqual(await readSessionSamples(root, "s1"), expected);
+  const entry = await findSessionFile(root, "s1");
+  assert.deepEqual(await readSessionEntry(entry), { ...expected, signature: `${entry.size}:${entry.mtimeMs}` });
+  // A malformed tail must not swallow the first intact record of the next frame.
+  const damaged = [records[0] + "\n", '{"bad', records[1] + "\n" + records[2] + "\n"];
+  await writeFile(entry.file, Buffer.concat(damaged.map(line => zstdCompressSync(Buffer.from(line)))));
+  assert.deepEqual(await readSessionSamples(root, "s1"), expected);
 });
 
 // ── quota (v2 / 0.3.0) ──────────────────────────────────────────────────────

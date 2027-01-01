@@ -112,7 +112,7 @@ test("fetchAliyunQuota prefers the pinned bl.cmd under turn-cost-tools when pres
   // a POSIX variant that would test a scenario that never happens.
   skip: process.platform !== "win32" && "pinned bl.cmd shim is Windows-only (plugin deploys on Windows)",
 }, async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "turn-cost-tools-"));
+  const dir = await mkdtemp(join(tmpdir(), "turn cost tools - "));
   const bin = join(dir, "node_modules", ".bin");
   await import("node:fs/promises").then(async ({ mkdir }) => {
     await mkdir(bin, { recursive: true });
@@ -137,6 +137,17 @@ test("Qwen bl normalizes the weekly percentage and remainingPercent", () => {
   assert.equal(normalized.usedPercent, 0.375);
   assert.equal(normalized.remainingPercent, 0.625);
   assert.equal(normalized.expireAt, new Date(resetMs).toISOString());
+});
+
+test("unloading must not manage a service after our original process exited", async () => {
+  let killed = false;
+  const service = {
+    kimiChild: { exitCode: 1, signalCode: null, kill() { killed = true; } },
+    kimiServerTokenFile: undefined,
+  };
+  await TurnCostService.prototype.stopSelfKimiServer.call(service);
+  assert.equal(killed, false);
+  assert.equal(service.kimiChild, null);
 });
 
 test("quota isolates one endpoint failure and still returns the other route", async () => {

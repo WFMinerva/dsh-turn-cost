@@ -6,6 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { TurnCostService } from "../lib/index.js";
+import { remoteMethods } from "@deepseek-ai/dsh-typert-protocol";
 
 let seq = 0;
 function event(type, time, data) {
@@ -179,4 +180,136 @@ test("the fold cache holds at most 16 sessions and evicts the least recently use
   assert.equal(service.cache.has("cache-session-1"), true, "a recently used session survives");
   assert.equal(service.cache.has("cache-session-2"), false, "the least recently used session is dropped");
   assert.equal(service.cache.has("cache-session-17"), true, "the newest session is kept");
+});
+
+test("the official gateway can discover all seven distinct one-request endpoints", () => {
+  const { service } = makeService([]);
+  const names = ["query", "sessionTotals", "quota", "ratesRead", "ratesWrite", "modelsSeen", "ratesEffective"];
+  assert.deepEqual(remoteMethods(service).map(m => m.method), names);
+  for (const name of names) {
+    assert.match(String(service[name]), /\(request\)/);
+    assert.equal(service[name].length, 1);
+  }
+});
+
+test("recovering the official source supersedes a fallback at the same live sequence", async () => {
+  const events = log(1);
+  const { service } = makeService(events);
+  const live = { seq: events.length, snapshotEvents: () => [] };
+  service.ctx.sessions.get = () => live;
+  let reads = 0;
+  service.ctx.get = () => ({ async readSession() {
+    if (++reads === 1) throw Error("temporarily unavailable");
+    return { events };
+  } });
+  const request = { sessionId: "retry-live", turn: 1 };
+  assert.equal(await service.query(request), null);
+  assert.equal((await service.query(request))?.outputTokens, 200);
+  assert.equal(reads, 2);
+});
+
+test("a historical snapshot with the same size and sequence may contain corrected usage", async () => {
+  const events = log(1);
+  const { service } = makeService(events, { delayMs: 0 });
+  const request = { sessionId: "replaced" };
+  assert.equal((await service.sessionTotals(request)).outputTokens, 200);
+  events[1].data.usage.outputTokens = 900;
+  assert.equal((await service.sessionTotals(request)).outputTokens, 900);
+});
+
+test("prepared reads reuse only the same data and revision and release every observation", async () => {
+  const { service } = makeService([]);
+  let data = {}, revision = "a", releases = 0, materialized = 0;
+  const events = log(1);
+  const options = [];
+  service.ctx.get = () => ({
+    async observeSession(id, opts) {
+      options.push(opts);
+      return {
+        source: "prepared", data, revision,
+        get events() { materialized++; return events; },
+        [Symbol.dispose]() { releases++; },
+      };
+    },
+  });
+  const turn = async () => (await service.query({ sessionId: "history", turn: 1 }))?.outputTokens;
+  assert.equal(await turn(), 200);
+  assert.equal(await turn(), 200);
+  events[1].data.usage.outputTokens = 300;
+  revision = "b";
+  assert.equal(await turn(), 300);
+  data = {};
+  events[1].data.usage.outputTokens = 400;
+  assert.equal(await turn(), 400);
+  assert.equal(releases, 4);
+  assert.equal(materialized, 3);
+  assert.ok(options.every(o => o.projectionMode === "none"));
+});
+
+test("a broken observation is released before retrying through the exact read", async () => {
+  const { service } = makeService([]);
+  let released = false;
+  service.ctx.get = () => ({
+    observeSession: async () => ({
+      source: "prepared", data: {}, revision: "1",
+      get events() { throw Error("unavailable"); },
+      [Symbol.dispose]() { released = true; },
+    }),
+    readSession: async () => ({ events: released ? log(1) : [] }),
+  });
+  assert.equal((await service.sessionTotals({ sessionId: "retry" }))?.steps, 1);
+});
+
+test("live replacement at the same sequence cannot inherit prices or an unfinished read", async () => {
+  const { service } = makeService([]);
+  const makeLive = value => ({ id: "live", seq: 2, value });
+  let live = makeLive(11);
+  service.ctx.sessions.get = () => live;
+  const pending = [];
+  service.ctx.get = () => ({
+    observeSession() {
+      const events = log(1);
+      events[1].data.usage.outputTokens = live.value;
+      return new Promise(resolve => pending.push(() => resolve({
+        source: "live", cursor: 1, events, [Symbol.dispose]() {},
+      })));
+    },
+  });
+  const read = () => service.sessionTotals({ sessionId: "live" });
+  const old = read();
+  live = makeLive(22);
+  const changed = read();
+  assert.equal(pending.length, 2);
+  pending[1]();
+  assert.equal((await changed).outputTokens, 22);
+  pending[0]();
+  assert.equal((await old).outputTokens, 11);
+  assert.equal((await read()).outputTokens, 22);
+  live = makeLive(33);
+  const replaced = read();
+  assert.equal(pending.length, 3);
+  pending[2]();
+  assert.equal((await replaced).outputTokens, 33);
+});
+
+test("repeated live reads reuse pricing, isolate returned arrays and reprice without reading events", async () => {
+  const events = log(8);
+  const { service, state } = makeService(events, { delayMs: 0 });
+  service.ctx.sessions.get = () => ({ seq: events.length });
+  const request = { sessionId: "hot", messageId: "m-5" };
+  let prices = 0;
+  service.rates = { models: { get "deepseek-flash"() { prices++; return { input: 5 }; } } };
+  const total = await service.sessionTotals(request);
+  const turn = await service.query(request);
+  const reads = prices;
+  assert.ok(reads > 0);
+  turn.models.push("unrelated");
+  total.models.length = 0;
+  assert.deepEqual((await service.sessionTotals(request)).models, ["deepseek-flash"]);
+  assert.deepEqual((await service.query({ sessionId: "hot", turn: 5 })).models, ["deepseek-flash"]);
+  assert.equal(prices, reads);
+  service.rates = { models: { "deepseek-flash": { input: 10 } } };
+  assert.equal((await service.query(request)).cost, turn.cost * 2);
+  assert.equal((await service.sessionTotals(request)).cost, total.cost * 2);
+  assert.equal(state.reads, 1);
 });

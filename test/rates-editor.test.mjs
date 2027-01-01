@@ -172,6 +172,50 @@ test("only a missing overlay starts empty; invalid files survive both reads and 
   }
 });
 
+test("a rejected editor file cannot silently replace the active CNY card", async t => {
+  const service = makeService([header(100, "test"), message(1, 1, 1000, "test")]);
+  service.editorRatesFile = tempEditor(t);
+  service.ratesPathConfigured = tempEditor(t);
+  writeFileSync(service.ratesPathConfigured, '\uFEFF{"models":{"test":{"input":5}}}');
+  for (const raw of ['{"models":{"test":{"input":-2}}}', '{"currency":"USD","models":{"test":{"input":12}}}']) {
+    writeFileSync(service.editorRatesFile, raw);
+    service.reloadRates();
+    assert.ok((await service.ratesEffective()).error);
+    assert.equal((await service.sessionTotals({ sessionId: "s1" })).cost, 5);
+    assert.equal(readFileSync(service.editorRatesFile, "utf8"), raw);
+  }
+});
+
+test("a price validation error never enables a disabled subscription route", t => {
+  const service = makeService();
+  service.editorRatesFile = tempEditor(t);
+  const quota = { "kimi-coding": { enabled: false }, "qwen-token-plan-cn": { enabled: false } };
+  writeFileSync(service.editorRatesFile, JSON.stringify({ models: { typo: { input: "2" } }, quota }));
+  service.reloadRates();
+  assert.deepEqual(service.quotaRoutes, {});
+  assert.equal(service.rates.models.typo, undefined);
+});
+
+test("malformed historical prices cannot corrupt other rates or be overwritten", async t => {
+  const service = makeService([header(100, "m"), message(1, 1, 1000, "m")]);
+  service.editorRatesFile = tempEditor(t);
+  service.ratesPathConfigured = tempEditor(t);
+  for (const past of [{ input: -20 }, {}, { peak: null, offPeak: { input: 1 } }, { input: 1, before: "never" }]) {
+    const raw = JSON.stringify({ models: {
+      m: { input: 2, history: [{ before: 2000, ...past }] }, sibling: { output: 7 },
+    } });
+    for (const path of [service.ratesPathConfigured, service.editorRatesFile]) {
+      writeFileSync(path, raw);
+      service.reloadRates();
+      assert.equal((await service.sessionTotals({ sessionId: "s1" })).unpriced, 1);
+      assert.equal(service.rates.models.sibling.output, 7);
+    }
+    assert.equal((await service.ratesWrite({ rates: { models: {} } })).ok, false);
+    assert.equal(readFileSync(service.editorRatesFile, "utf8"), raw);
+    writeFileSync(service.editorRatesFile, "{}");
+  }
+});
+
 test("editing B keeps A's cache write charge, history and metadata; clearing and deleting are intentional", async (t) => {
   const step = message(1, 1, 1000, "A", 0);
   step.data.usage.cacheWriteTokens = 1_000_000;

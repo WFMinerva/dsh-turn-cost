@@ -17,7 +17,7 @@ export interface TurnCostBuckets {
   outputTokens: number;
   /** Prompt tokens served from the provider's cache. */
   cacheReadTokens: number;
-  /** Prompt tokens written to the provider's cache (reported, not billed). */
+  /** Prompt tokens written to cache. Priced when the card sets cacheWrite. */
   cacheWriteTokens: number;
 }
 
@@ -27,7 +27,7 @@ export interface TurnCostAggregate extends TurnCostBuckets {
   cost: number;
   /** Cache-read share of prompt-side input, or null when there was no input. */
   cacheHitRate: number | null;
-  /** Number of priced steps considered. */
+  /** Total steps considered, including those without a price. */
   steps: number;
   /** Steps that had a rate entry. */
   priced: number;
@@ -108,6 +108,8 @@ export interface TurnCostRatePrices {
 export interface TurnCostRateEntry extends TurnCostRatePrices {
   peak?: TurnCostRatePrices;
   offPeak?: TurnCostRatePrices;
+  /** Handwritten previous cards, each with an exclusive end time in epoch milliseconds. */
+  history?: Array<Omit<TurnCostRateEntry, "history"> & { before: number }>;
   note?: string;
 }
 

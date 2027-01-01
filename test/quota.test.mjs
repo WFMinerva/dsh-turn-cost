@@ -37,3 +37,47 @@ test("normalizeAliyunBl: per-week percentage shape and Credits fallback", () => 
   assert.equal(normalizeAliyunBl({}), null);
   assert.equal(normalizeAliyunBl(null), null);
 });
+
+test("missing or malformed numbers never mean zero usage or a full quota", () => {
+  for (const value of [null, "", "   ", false, [], [0], {}, { toString: 1 }, -1, "0x0"]) {
+    assert.equal(normalizeAliyunBl({ per1WeekPercentage: value }), null);
+    assert.equal(normalizeAliyunBl({ total: 100, used: value }), null);
+    assert.equal(normalizeKimiLocalUsage({
+      data: { kind: "ok", summary: { label: "Weekly limit", limit: 100, used: value } },
+    }), null);
+  }
+  assert.equal(normalizeAliyunBl({ per1WeekPercentage: " 0 " }).remainingPercent, 1);
+  assert.equal(normalizeAliyunBl({ per1WeekPercentage: 1 }).remainingPercent, 0);
+});
+
+test("Kimi retains valid windows without inventing a balance or reset time", () => {
+  const data = {
+    kind: "ok", limits: {}, extra_usage: { balance_cents: null, monthly_used_cents: "0" },
+    summary: { label: "Weekly limit", limit: "100", used: "10", reset_hint: "in 9999999999999d" },
+  };
+  const out = normalizeKimiLocalUsage({ data });
+  assert.equal(out.windows[0].remaining, 90);
+  assert.equal(out.windows[0].resetAt, undefined);
+  assert.equal(out.booster.balanceCny, null);
+  assert.equal(out.booster.monthlyUsedCny, 0);
+  data.summary.used = 0.5;
+  assert.equal(normalizeKimiLocalUsage({ data }), null);
+  data.limits = [{ limit: 40, used: 50, window: { duration: 1, timeUnit: "TIME_UNIT_WEEK" } }];
+  assert.equal(normalizeKimiLocalUsage({ data }).windows[0].remaining, 0);
+});
+
+test("Aliyun accepts valid partial Credits data and rejects impossible shares", () => {
+  for (const per1WeekResetTime of [null, "", false, 8_640_000_000_000_001, Number.MAX_VALUE]) {
+    const out = normalizeAliyunBl({ per1WeekPercentage: "0.25", per1WeekResetTime });
+    assert.equal(out.remainingPercent, 0.75);
+    assert.equal(out.expireAt, undefined);
+  }
+  assert.equal(normalizeAliyunBl({ per1WeekPercentage: null, total: 10, used: 2.5 }).remainingPercent, 0.75);
+  assert.equal(normalizeAliyunBl({ usedValue: "3", surplus: 1 }).remainingPercent, 0.25);
+  assert.equal(normalizeAliyunBl({ TotalValue: 5, TotalSurplusValue: 0 }).remainingPercent, 0);
+  for (const credit of [{ used: 2 }, { total: 0, used: 0 }, { total: 10, used: 11 },
+    { total: 10, remaining: 11 }, { total: 10, used: 9, remaining: 9 },
+    { total: 10, used: 0, remaining: -1 }, { total: -1, used: 0, remaining: 10 }]) {
+    assert.equal(normalizeAliyunBl(credit), null);
+  }
+});

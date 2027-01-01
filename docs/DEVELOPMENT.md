@@ -15,6 +15,7 @@
 | `lib/index.d.ts` | host 半的公开类型声明 | **手写**（实现是纯 JS），与 `lib/index.js` 的公开面同步改 |
 | `cordis.patch.yml` | bundle patch：往 profile 插入一行 `turn-cost` | 这一行就是「插件层」，官方安装路径靠它生效 |
 | `tools/peer-compat.mjs` | peer 模型 + 宿主版本漂移守卫 | 范围数学交给标准 `semver`（官方同款选项），不自造 |
+| `tools/bench-readouts.mjs` | 同一批合成会话的双版本计时和结果对照 | 只读宿主计算，不连接日用服务 |
 | `test/*.test.mjs` | 纯函数单测 + 真实服务行为测试 | `node --test` 运行，无网络 |
 | `package.json` | 双重身份：npm 包清单 + DSH bundle 清单（`dsh` 字段） | `files` 白名单：`lib`、`cordis.patch.yml`、`rates.example.json`、`README.md` |
 | `.github/workflows/test.yml` | CI：`npm ci` + 全量测试 | 不再有 Windows/PowerShell 专项 job |
@@ -47,25 +48,22 @@
 
 - 服务类继承 `TypertRemoteService`，构造函数里 `super(ctx, "turnCost")` 定 RPC 命名空间；`static inject = ["sessions"]` 只声明**必需**的上下文服务。`sessionQuery` **故意不进 inject**——它由后端插件挂载，写进 inject 会让「没有该后端」的组合把整个插件挂住（而那正是兜底路径存在的场景）；官方口径是「omit inject and query with `ctx.get()` at the use site」。
 - 方法用 `@Remote("query")` 装饰器暴露为端点 `turnCost/query`。DSH 走 SRC 发现（`typert-protocol` 的 "Visible binding consumed by the Gateway's source-mode discovery"），**不需要生成 typert 清单文件**。
-- **装饰器是坑**：Node 24 不执行装饰器语法，而 typert 协议依赖装饰器留下的 metadata，所以必须保留装饰器写法并手工转译——`lib/index.js` 顶部那两段 `__esDecorate` / `__runInitializers` 就是转译产物。新增 `@Remote` 方法时，照抄 static 块里对 `__esDecorate` 的调用方式再加一行，不要改写成普通对象注册。
+- **注册端点**。Node 24 不能直接执行装饰器语法。`lib/index.js` 的 `__esDecorate` 和 `__runInitializers` 只处理这里用到的公开实例方法，仍由官方 `Remote` 设置标记。用协议包的 `remoteMethods(service)` 检查七个方法，再核对真实网关能否调用。
 - 方法签名没有默认值时，网关按签名推导 wire 参数名：`async query(request)` → 客户端必须以 `request` 为参数名传（见下）。改参数名＝改 wire 协议，两边要同步。
 
-### 会话历史：官方 `ctx.sessionQuery`（0.5.3 起；0.6.1 起**唯一**数据来源）
+### 宿主怎样读取会话和判断用量是否有变化
 
-**唯一取数口**：`foldFor(sessionId)` 取 `ctx.get("sessionQuery")` 后 `await readSession(sessionId)` 拿 `{ session, inheritedEventCount, events }`，交给纯函数 `foldSessionEvents(events)` 折叠。官方口径（`packages/session-query/session-query/README.md`）：
-
-> Use `ctx.sessionQuery` from application code when you need to read or search session history without touching the session service or a storage backend directly.
-
-它 live 优先、带重放校验、返回的全部是脱离副本，且**日志命名代次与压缩格式由宿主负责**——0.5.2 那次「V3 版本化文件名」适配断裂正是不该由本插件承担的那类维护。
+`foldFor(sessionId)` 通过 `ctx.get("sessionQuery")` 取得可选服务。对照 [DSH 0.4.0-rc.1 会话查询说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/packages/session-query/session-query/README.md) 和[观察对象实现](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.1/packages/session-query/session-query/src/observation.ts)，优先使用 `observeSession(id, { projectionMode: "none" })`。只读这次观察固定的 `events`，每条返回和异常路径均在 `finally` 释放观察对象。没有该接口或观察失败时，调用 `readSession(id)` 取完整且经重放校验的事件副本。两条路径都交给 `foldSessionEvents`，日志命名与压缩格式由宿主处理。
 
 > **红线（0.6.1 血债）**：**不要自己读内存里的会话事件。** `Session` 把事件放在私有 `log` 里，对外只有 `snapshotEvents()`；**`Session` 没有 `events` 属性**（`log = []`、`get seq() { return SessionLogOffset(this.log.length) }`）。0.6.0 曾把「live 内存日志」当作第一优先并读 `live.events`——它恒为 `undefined`，折叠结果为空，`costOfSession([]) → null`，于是**每个被 UI 打开的会话金额都恒为 `null`**（界面只显示官方 token 数），而没被打开的会话反而正常。若要读内存会话，只用 `ctx.sessions.get(id)` 与 `session.snapshotEvents()` 这两个官方口子。
 
-**缓存（只为省读取，绝不作为数据来源）**：两级，键都来自官方数据。
+**何时可以复用结果**
 
-1. `ctx.sessions.get(id).seq` 按官方契约等于 `log.length`（零 I/O）；与缓存记录的 `liveSeq` 相同即直接复用折叠，省掉一次 `readSession` 的整份克隆。
-2. 读回的日志用 `sessionLogSignature(events)`（事件数 + 最大 `seq`）比对；相同则复用上一个折叠，**不再重新计价每一步**（真实会话 447 步时这是主要开销）。
+1. 正在使用的会话按实例和 `seq` 匹配。只共享同一版本的在途读取，旧请求迟到时不得覆盖新结果。官方读取失败时，磁盘兜底的结果不能阻止下一次重试。
+2. 历史会话每次向宿主核对。只有 `source === "prepared"`、`revision` 相同、`data` 仍是同一对象，才复用折叠结果。弱引用避免延长整份日志的寿命。旧接口只有事件副本，长度和最大序号相同仍可能存在更正，需要逐条核对用量、计时、路由、消息定位和标题。遇到歧义重新折叠。
+3. 宿主最多缓存 16 个会话。首次逐轮查询按轮号建立索引，只有查询过的轮次才缓存金额。重新加载价格后保留用量与索引，金额和额度路由重新计算。注册新端点和改变缓存条件时，同步检查 `test/concurrent-fold.test.mjs` 的实例替换、迟到结果和观察释放用例。
 
-`liveSeq` 读不到（无内存会话、形状不认识）只会关掉第一级短路，绝不影响结果。
+**如何复测性能**。在当前检出运行 `node tools/bench-readouts.mjs <可信的旧版检出目录>`。两个目录都要有按锁文件安装的依赖。省略参数仅测本版。脚本会加载两个检出的宿主代码，用相同的合成日志交错执行，检查新旧输出，分别测首次加载、重复读取、整段合计、改价、历史会话和旧接口。参考 [Node.js 的双版本基准](https://github.com/nodejs/node/blob/main/doc/contributing/writing-and-running-benchmarks.md)和 [Reselect 的缓存内存测试](https://github.com/reduxjs/reselect/pull/761)。结果只代表宿主进程内计算。测试条件和数据见 [CURRENT_STATE.md](../CURRENT_STATE.md)。
 
 **兜底**：组合里没有 `sessionQuery` 后端、或官方读取抛错时，回退 `foldFromLog(sessionId)`（扫 `<dsh-home>/sessions/**` 的 zstd 多帧 JSONL + 用 `snapshotEvents()` 合并内存会话）。这条路径**保留且有测试**，但要记住它是降级路径：任何「只有它能读到」的结论都说明官方路径有问题，先查那个。
 
@@ -243,7 +241,7 @@ incompatible with dsh 0.2.0-rc.2: peerDependencies {...}. ... Exact-version exem
 
 ## 七、0.2.0 新增件的维护要点
 
-- **新增 `@Remote` 端点**：照抄 `lib/index.js` static 块里 `sessionTotals`/`quota` 的 `__esDecorate` 调用（先声明 `_xxx_decorators` 变量再装饰），参数名 `request` 是 wire 协议的一部分。
+- **新增 `@Remote` 端点**。将方法名加入 `lib/index.js` 的静态注册列表，签名使用 `async 方法名(request)`。同步更新类型和网关发现测试。
 - **费率表 schema**（`rates.json`，version 1）：`{ currency, models: { <model>: 平价{input,cacheRead,cacheWrite?,output} | 峰谷{peak,offPeak} }, aliases }`；schema 演进时 bump `RATES_VERSION`（fold.js）并写迁移说明。
 - **费率表可选 `history`（0.5.1，纯增字段，version 不变）**：条目可再加 `history: [{ before, peak, offPeak }]`，语义与内置表一致（`before` 之前用该档）；用户写了 `history` 就与内置条目同等对待。注意**平价覆盖会连带丢掉内置历史档**——用户若只想改当前价又不想丢历史精度，应写 `history` 而不是整条替换（`rates.example.json` 的 `deepseek-v4-flash` 条目有提示文案）。
 - **`listSessions` 的目录约定**：`<dsh-home>/sessions/<workspace>/<sessionId>/session[.v<N>].jsonl.zstd`；目录不可读/文件缺失一律跳过，枚举永不抛。

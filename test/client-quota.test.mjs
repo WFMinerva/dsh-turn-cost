@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const source = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
 
-function loadClient(localStorage, document) {
+function loadClient(localStorage, document, call = async () => ({ ok: false })) {
   let factory;
   // The detail panel follows scroll/resize, so the harness has to record window
   // listeners instead of dropping them.
@@ -80,7 +80,7 @@ function loadClient(localStorage, document) {
   const ctx = {
     effect() {},
     locale: { register() {} },
-    connection: { rpc: { call: async () => ({ ok: false }) } },
+    connection: { rpc: { call } },
     slots: {
       inject(_name, callback) {
         callback();
@@ -118,7 +118,11 @@ function loadClient(localStorage, document) {
     }
     return due.length;
   };
-  return { react, badge: component("turn-cost"), dock: component("turn-cost-dock"), settings: component("turn-cost-display"), windowListeners, fireWindow, timers, flushEffects, runTimers };
+  const inject = (id) => registrations.find(({ descriptor }) => descriptor.id === id).descriptor.inject();
+  return {
+    react, inject, badge: component("turn-cost"), dock: component("turn-cost-dock"), settings: component("turn-cost-display"),
+    windowListeners, fireWindow, timers, flushEffects, runTimers,
+  };
 }
 
 const t = (key, values) => (values === undefined ? key : `${key} ${JSON.stringify(values)}`);
@@ -907,7 +911,7 @@ test("cache-write-only prices survive loading, renaming and saving, even at zero
       return { ok: true, value: { ok: true, revision: "r2" } };
     },
   };
-  const refs = [{ current: null }, { current: 0 }];
+  const refs = [{ current: null }, { current: 0 }, { current: false }];
   let index = 0;
   client.react.useRef = () => refs[index++];
   client.react.states = [null, [], null, false, null, false, null];
@@ -1187,4 +1191,177 @@ test("the model picker reuses the names the dock's sessionTotals reply already c
   assert.equal(client.react.stateCalls.includes(true), false, "no loading state is shown for the instant list");
   const seen = client.react.stateCalls.find(Array.isArray);
   assert.deepEqual(Array.from(seen, (item) => item.id), ["deepseek-flash", "GLM-5.3-Flash"]);
+});
+
+test("the turn builds details only on click and unmount removes its panel", () => {
+  const { document } = fakeDocument();
+  const client = loadClient(makeStorage(), document);
+  const translations = [];
+  client.react.states = [{ ok: true, value: { ...baseResult, cost: 2 } }, null, false, false, 0];
+  const button = firstButton(client.badge({
+    sessionId: "s", messageId: "m", queryCost: () => new Promise(() => {}),
+    t(key, values) { translations.push(key); return t(key, values); },
+  }));
+  const cleanups = client.flushEffects();
+  assert.equal(translations.some((key) => key.startsWith("panel.")), false);
+  button.props.ref.current = document.createElement("button");
+  button.props.onClick();
+  assert.ok(translations.includes("panel.total"));
+  for (const cleanup of cleanups) cleanup();
+  assert.equal(document.body.children.length, 0);
+  assert.equal(client.windowListeners.get("scroll").size, 0);
+});
+
+test("a near-perfect cache hit rate never claims all input tokens were cached", () => {
+  for (const render of [renderBadge, renderDock]) {
+    const view = (rate) => textOf(render({ ok: true, value: { ...baseResult, cacheHitRate: rate } }));
+    assert.match(view(0.99999), />99\.9%/);
+    assert.match(view(1), /100%/);
+  }
+});
+
+test("two rapid switches preserve each other even before the settings rerender", () => {
+  const client = loadClient(makeStorage());
+  const { cost, speed } = fieldInputs(client).turn;
+  cost.props.onChange();
+  speed.props.onChange();
+  const current = fieldInputs(client).turn;
+  assert.equal(current.cost.props.checked, false);
+  assert.equal(current.speed.props.checked, false);
+});
+
+test("a rejected turn query cannot poison its cache or leave a timer after unmount", async () => {
+  const client = loadClient(makeStorage());
+  let calls = 0;
+  const mount = () => {
+    client.react.states = [null, null, false, false, 0];
+    client.badge({
+      sessionId: "s", messageId: "m", t,
+      async queryCost() {
+        if (++calls === 1) throw new Error("disconnected");
+        return { ok: true, value: baseResult };
+      },
+    });
+    return client.flushEffects();
+  };
+  const cleanups = mount();
+  await new Promise(setImmediate);
+  assert.equal(client.react.stateCalls.at(-1).ok, false);
+  for (const cleanup of cleanups) cleanup();
+  assert.equal(client.timers.size, 0);
+  mount();
+  await new Promise(setImmediate);
+  assert.equal(calls, 2);
+  assert.equal(client.react.stateCalls.at(-1).value, baseResult);
+});
+
+test("identical dock requests share one RPC, a bucket correction with the same total starts another", async () => {
+  const requests = [];
+  const client = loadClient(makeStorage(), undefined, (path, method, { args }) => {
+    assert.equal(path, "/api");
+    assert.equal(method, "turnCost/sessionTotals");
+    assert.deepEqual(Object.keys(args.request), ["sessionId"]);
+    return new Promise((resolve) => requests.push(resolve));
+  });
+  const { querySessionTotals } = client.inject("turn-cost-dock");
+  const mount = (input, read) => {
+    renderDock(null, { client, querySessionTotals, projection: { uncachedInputTokens: input, cacheReadTokens: read } });
+    const cleanups = client.flushEffects();
+    client.runTimers(0);
+    return () => cleanups.forEach((fn) => fn());
+  };
+  const first = mount(60, 40);
+  const second = mount(60, 40);
+  assert.equal(requests.length, 1);
+  first();
+  second();
+  mount(40, 60);
+  assert.equal(requests.length, 2);
+  requests[1]({ ok: true, value: { cost: 1 } });
+  await new Promise(setImmediate);
+  requests[0]({ ok: true, value: { cost: 2 } });
+  await new Promise(setImmediate);
+  assert.deepEqual(client.react.stateCalls.map((r) => r.value.cost), [1]);
+  mount(40, 60);
+  assert.equal(requests.length, 3, "completed totals must not pin a live session");
+  requests[2]({ ok: true, value: null });
+});
+
+test("the model picker ignores stale answers after switching conversations and only sends one request", async () => {
+  const client = loadClient(makeStorage());
+  renderDock(null, { client });
+  const requests = [];
+  client.react.states = [[], [], null, false, null, false, null];
+  const settings = client.settings({ t, readModels: () => new Promise((resolve) => requests.push(resolve)) });
+  const click = findButtonByText(settings, "rates.pick").props.onClick;
+  const work = click();
+  click();
+  assert.equal(requests.length, 1);
+  client.react.states = [null, null, false, 0];
+  client.dock({ sessionId: "different", t });
+  requests[0]({ ok: true, value: { models: [{ model: "obsolete" }] } });
+  await work;
+  assert.equal(client.react.stateCalls.some(Array.isArray), false);
+  assert.ok(client.react.stateCalls.includes(false), "picker must unlock for the new session");
+});
+
+test("an active save excludes another click, then a rejected save unlocks the editor", async () => {
+  const client = loadClient(makeStorage());
+  const rows = [{ id: "A", mode: "flat", input: "1" }];
+  const requests = [];
+  client.react.states = [rows, [], null, false, null, false, null];
+  const tree = client.settings({ t, writeRates: () => new Promise((resolve, reject) => requests.push({ resolve, reject })) });
+  const click = findButtonByText(tree, "rates.save").props.onClick;
+  const work = click();
+  click();
+  assert.equal(requests.length, 1);
+  requests[0].reject(new Error("offline"));
+  await work;
+  assert.ok(client.react.stateCalls.some((value) => value?.kind === "error"));
+  const retry = click();
+  assert.equal(requests.length, 2);
+  requests[1].resolve({ ok: true, value: { ok: true, revision: "recovered" } });
+  await retry;
+  assert.match(client.react.stateCalls.at(-1).text, /rates\.saved/);
+});
+
+test("a pending turn cannot publish a pre-save price or remove the replacement read", async () => {
+  const client = loadClient(makeStorage());
+  const requests = [];
+  const mount = () => {
+    client.react.states = [null, null, false, false, 0];
+    client.badge({ sessionId: "s", messageId: "m", t, queryCost: () => new Promise((resolve) => requests.push(resolve)) });
+    client.flushEffects();
+  };
+  mount();
+  const editor = renderRateEditor(client, [{ id: "A", mode: "flat", input: "2" }], []);
+  await findButtonByText(editor, "rates.save").props.onClick();
+  client.react.stateCalls.length = 0;
+  mount();
+  assert.equal(requests.length, 2);
+  requests[1]({ ok: true, value: { cost: 2 } });
+  await new Promise(setImmediate);
+  requests[0]({ ok: true, value: { cost: 1 } });
+  await new Promise(setImmediate);
+  assert.deepEqual(client.react.stateCalls.filter((v) => v?.ok).map((v) => v.value.cost), [2]);
+  mount();
+  assert.equal(requests.length, 2);
+});
+
+test("editing a tier preserves the other prices, including the hidden cache-write field", async () => {
+  const client = loadClient(makeStorage());
+  const writes = [];
+  const rows = [{ key: "r1", id: "A", mode: "tiered", peak: { input: "1", cacheWrite: 3 }, offPeak: { input: "2" } }];
+  const grid = findNodeByClass(renderRateEditor(client, rows, writes), "dtc-tiered");
+  const inputs = grid.props.children[1].props.children;
+  inputs[3].props.onChange({ target: { value: "4" } });
+  const edit = client.react.stateCalls.find((value) => typeof value === "function");
+  const updated = edit(rows);
+  assert.equal(updated[0].key, "r1");
+  assert.equal(updated[0].offPeak, rows[0].offPeak);
+  assert.equal(rows[0].peak.output, undefined, "do not modify the original row");
+  await findButtonByText(renderRateEditor(client, updated, writes), "rates.save").props.onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(writes[0].models.A)), {
+    peak: { input: 1, cacheWrite: 3, output: 4 }, offPeak: { input: 2 },
+  });
 });

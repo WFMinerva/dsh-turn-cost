@@ -327,6 +327,18 @@ test("a live replacement without timing cannot inherit the old disk speed", asyn
   assert.equal("decodeTokens" in result, false);
 });
 
+test("a new live owner takes precedence over an unchanged fallback file and sequence", async t => {
+  const { ctx } = makeCtx();
+  let live = liveSession("s1", timedLog(11));
+  ctx.sessions.get = () => live;
+  const service = new TurnCostService(ctx, {});
+  service.sessionsRoot = await writeHistory(t, timedLog(5));
+  const query = () => service.query({ sessionId: "s1", turn: 1 });
+  assert.equal((await query()).outputTokens, 11);
+  live = liveSession("s1", timedLog(22));
+  assert.equal((await query()).outputTokens, 22);
+});
+
 test("an unreadable session degrades to no figure rather than an invented one", async () => {
   const official = {
     async readSession() {
