@@ -2,11 +2,32 @@
 
 [![featured in awesome-dsh-plugin](https://img.shields.io/badge/awesome--dsh--plugin-featured-2ea44f)](https://github.com/beancookie/awesome-dsh-plugin)
 
-在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的对话里查看**每轮预估费用、输出速度和会话总价**。使用 Kimi 或千问订阅时，还能看到剩余额度。
+在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 里，**回复下方显示本轮预估费用，输入框下方显示会话总价**。点击读数就能查看输入和输出用量、缓存命中率和输出速度。使用 Kimi 或千问订阅时，还能看到剩余额度。
 
 A DeepSeek Harness web plugin for per-turn and session cost estimates, token usage, output speed, cache hits and subscription quotas. Choose what to show and click a readout for details.
 
-[安装](#安装) · [显示设置](#显示设置) · [应用内价格编辑器](#应用内价格编辑器) · [计费口径](#计费口径与边界) · [自定义费率表](#自定义费率表) · [贡献者](#contributors)
+[安装](#安装) · [查看用量](#查看用量) · [显示设置](#显示设置) · [应用内价格编辑器](#应用内价格编辑器) · [计费口径](#计费口径与边界) · [自定义费率表](#自定义费率表) · [贡献者](#contributors)
+
+## 0.9.1 亮点
+
+- **长会话反复查看更快。** 在 1 万步模拟会话中，重复读取 40 轮费用和会话总价，插件计算耗时从 3.422 毫秒降到 0.014 毫秒。用量或单价变化后会重新计算。
+- **同一模型多次调价，旧用量按当时的单价算。** 在[费率表](#自定义费率表)里填好历史价格和每档的截止时间，即使同一轮对话跨过调价时刻，每一步也按各自的单价计算。
+- **查不到额度时隐藏读数。** Kimi 或千问缺少用量数据时，不再把未知的剩余额度显示成 100%。
+
+<details>
+<summary>查看长会话实测数据和适用范围</summary>
+
+同一组模拟数据共 1,000 轮，每轮 10 步。下表均为读取 40 轮费用和底栏总价的耗时中位数。
+
+| 操作 | 0.9.0 | 0.9.1 |
+|---|---:|---:|
+| 首次计算 | 6.774 毫秒 | 2.241 毫秒 |
+| 用量和单价不变，再次读取 | 3.422 毫秒 | 0.014 毫秒 |
+| 修改单价后重新计算 | 2.310 毫秒 | 0.831 毫秒 |
+
+三次独立测试中，**重复读取提速 233–245 倍**。计时只覆盖插件内部计算，不含读盘、网络和界面渲染。旧版宿主如果无法标记历史记录的变更，插件会逐条核对用量，连续查询历史轮次可能更慢。详见[测试方法和完整结果](CURRENT_STATE.md)。
+
+</details>
 
 ## 查看用量
 
@@ -78,7 +99,7 @@ A DeepSeek Harness web plugin for per-turn and session cost estimates, token usa
 | 本地目录 | `dsh plugin --profile <profile> add <绝对路径>` |
 | tarball | `dsh plugin --profile <profile> add <绝对路径>.tgz` |
 
-- 把 `<profile>` 换成目标 profile 名，例如桌面版为 `desktop`。
+- 把 `<profile>` 换成目标 profile 名，桌面版用 `desktop`，Web 版用 `web`。两边都用时，分别安装一次。
 - 本地目录会被装成 `link:`（指向检出目录），改完代码重启即生效；npm 与 tarball 形式是复制安装，适合固定版本。
 - **安装后需要重启该 profile 才生效**：插件成员在启动时确定（`dsh web` 重新启动，桌面应用完全退出后重新打开）。
 - 卸载：`dsh plugin --profile <profile> remove dsh-turn-cost`。
@@ -114,6 +135,8 @@ A DeepSeek Harness web plugin for per-turn and session cost estimates, token usa
     ]
   }
   ```
+
+  例如，2026 年 12 月 31 日、2027 年 1 月 1 日和 1 月 4 日各有一次调用，每次都有 100 万个未缓存输入 token。按这份费率表，三次输入费用分别是 1 元、2 元、3 元，合计 **6 元**。如果全部套用最新单价，就会多算 3 元。
 
 - `aliases` 用于计价时将不同的模型名映射到同一个费率条目，和界面中设置的显示别名相互独立。
 - 没有 token 单价的套餐，把四个单价都写 0 并加 `note` 说明——token 照常显示，金额恒为 0，不编造价格。
