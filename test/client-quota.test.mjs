@@ -823,7 +823,7 @@ function findButtonByText(node, label) {
 function renderRateEditor(client, rows, writes) {
   // The harness renders function components inline, so the settings block
   // mounts the real editor; its five state slots are seeded here.
-  client.react.states = [rows, [], null, false, null, false, null];
+  client.react.states = [rows, [], null, false, null, false, null, null, null];
   return client.settings({
     t,
     readEffective: async () => ({ ok: true, value: { builtin: [], custom: [] } }),
@@ -849,8 +849,8 @@ test("the price editor saves a CNY-only flat and tiered payload", async () => {
     version: 1,
     currency: "CNY",
     models: {
-      "flat-model": { input: 2, cacheRead: 0.5, output: 8 },
-      "tier-model": { peak: { input: 2, cacheRead: 0.04, output: 8 }, offPeak: { input: 1, cacheRead: 0.02, output: 4 } },
+      "flat-model": { input: 2, cacheRead: 0.5, output: 8, currency: "CNY" },
+      "tier-model": { peak: { input: 2, cacheRead: 0.04, output: 8 }, offPeak: { input: 1, cacheRead: 0.02, output: 4 }, currency: "CNY" },
     },
   });
 });
@@ -914,17 +914,17 @@ test("cache-write-only prices survive loading, renaming and saving, even at zero
   const refs = [{ current: null }, { current: 0 }, { current: false }];
   let index = 0;
   client.react.useRef = () => refs[index++];
-  client.react.states = [null, [], null, false, null, false, null];
+  client.react.states = [null, [], null, false, null, false, null, null, null];
   client.settings(props);
   client.flushEffects();
   await new Promise((resolve) => setImmediate(resolve));
   const rows = client.react.stateCalls.find((v) => Array.isArray(v) && v.length === 2);
   index = 0;
-  client.react.states = [[{ ...rows[0], id: "new" }, rows[1]], [], null, false, null, false, null];
+  client.react.states = [[{ ...rows[0], id: "new" }, rows[1]], [], null, false, null, false, null, null, null];
   findButtonByText(client.settings(props), "rates.save").props.onClick();
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(JSON.parse(JSON.stringify(writes)), [{
-    rates: { version: 1, currency: "CNY", models: { new: custom[0].entry, B: custom[1].entry } },
+    rates: { version: 1, currency: "CNY", models: { new: { ...custom[0].entry, currency: "CNY" }, B: { ...custom[1].entry, currency: "CNY" } } },
     revision: "r1", sourceIds: { new: "A", B: "B" },
   }]);
   assert.equal(refs[0].current, "r2");
@@ -949,7 +949,7 @@ test("reading the session models says so at once and disables the buttons", asyn
   renderDock(null, { client });
   let answer;
   const pending = new Promise((resolve) => { answer = resolve; });
-  client.react.states = [[], [], null, false, null, false, null];
+  client.react.states = [[], [], null, false, null, false, null, null, null];
   client.react.stateCalls = [];
   const tree = client.settings({
     t,
@@ -1072,7 +1072,7 @@ function findNodeByClass(node, className) {
 test("the seen-model chips merge the same model name from several providers", async () => {
   const client = loadClient(makeStorage());
   renderDock(null, { client }); // the dock owns the session the editor borrows
-  client.react.states = [[], [], null, false, null, false, null];
+  client.react.states = [[], [], null, false, null, false, null, null, null];
   client.react.stateCalls = [];
   const tree = client.settings({
     t,
@@ -1107,7 +1107,7 @@ test("every rate editor child carries a unique key so a new row cannot shift the
     { id: "deepseek-flash", provider: "deepseek-account", count: 129, providers: ["deepseek-account", "qwenwork"] },
     { id: "GLM-5.3-Flash", provider: "scnet", count: 53, providers: ["scnet"] },
   ];
-  client.react.states = [[], [], null, false, seen, false, null];
+  client.react.states = [[], [], null, false, seen, false, null, null, null];
   const tree = client.settings({
     t,
     readEffective: async () => ({ ok: true, value: { builtin: [], custom: [] } }),
@@ -1133,24 +1133,25 @@ test("the save button is quiet until something is edited, then green until saved
     writeRates: async (rates) => { writes.push(rates); return { ok: true, value: { ok: true } }; },
     readModels: async () => ({ ok: true, value: { models: [] } }),
   };
-  client.react.states = [null, [], null, false, null, false, null];
+  client.react.states = [null, [], null, false, null, false, null, null, null];
   client.react.stateCalls = [];
   client.settings(props);
   client.flushEffects();
   await new Promise((resolve) => setImmediate(resolve));
   const loadedRows = client.react.stateCalls.find((value) => Array.isArray(value) && value.length > 0);
-  const savedDraft = client.react.stateCalls.find((value) => typeof value === "string");
+  // The editor records the fx-table draft and the rows draft; the rows draft is the last one.
+  const savedDraft = client.react.stateCalls.filter((value) => typeof value === "string").at(-1);
   assert.ok(loadedRows !== undefined && typeof savedDraft === "string", "loading records the baseline draft");
 
   // Loaded, untouched: idle (gray) class, no green.
-  client.react.states = [loadedRows, [], null, false, null, false, savedDraft];
+  client.react.states = [loadedRows, [], null, false, null, false, savedDraft, null, null];
   let save = findButtonByText(client.settings(props), "rates.save");
   assert.match(save.props.className, /dtc-btn--idle/);
   assert.doesNotMatch(save.props.className, /dtc-btn--primary/);
 
   // Edited one value, not saved: turns green right away.
   const editedRows = loadedRows.map((row) => ({ ...row, input: "2" }));
-  client.react.states = [editedRows, [], null, false, null, false, savedDraft];
+  client.react.states = [editedRows, [], null, false, null, false, savedDraft, null, null];
   save = findButtonByText(client.settings(props), "rates.save");
   assert.match(save.props.className, /dtc-btn--primary/, "an unsaved edit highlights the save button");
 
@@ -1159,9 +1160,9 @@ test("the save button is quiet until something is edited, then green until saved
   save.props.onClick();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(writes.length, 1);
-  const newDraft = client.react.stateCalls.find((value) => typeof value === "string" && value !== savedDraft);
+  const newDraft = client.react.stateCalls.filter((value) => typeof value === "string" && value !== savedDraft).at(-1);
   assert.ok(newDraft !== undefined, "a successful save stores the new baseline");
-  client.react.states = [editedRows, [], null, false, null, false, newDraft];
+  client.react.states = [editedRows, [], null, false, null, false, newDraft, null, null];
   save = findButtonByText(client.settings(props), "rates.save");
   assert.match(save.props.className, /dtc-btn--idle/, "after saving the button is quiet again");
   assert.doesNotMatch(save.props.className, /dtc-btn--primary/);
@@ -1176,7 +1177,7 @@ test("the model picker reuses the names the dock's sessionTotals reply already c
   await new Promise((resolve) => setImmediate(resolve));
 
   let calls = 0;
-  client.react.states = [[], [], null, false, null, false, null];
+  client.react.states = [[], [], null, false, null, false, null, null, null];
   client.react.stateCalls = [];
   const tree = client.settings({
     t,
@@ -1354,7 +1355,7 @@ test("editing a tier preserves the other prices, including the hidden cache-writ
   const rows = [{ key: "r1", id: "A", mode: "tiered", peak: { input: "1", cacheWrite: 3 }, offPeak: { input: "2" } }];
   const grid = findNodeByClass(renderRateEditor(client, rows, writes), "dtc-tiered");
   const inputs = grid.props.children[1].props.children;
-  inputs[3].props.onChange({ target: { value: "4" } });
+  inputs[4].props.onChange({ target: { value: "4" } });
   const edit = client.react.stateCalls.find((value) => typeof value === "function");
   const updated = edit(rows);
   assert.equal(updated[0].key, "r1");
@@ -1362,6 +1363,6 @@ test("editing a tier preserves the other prices, including the hidden cache-writ
   assert.equal(rows[0].peak.output, undefined, "do not modify the original row");
   await findButtonByText(renderRateEditor(client, updated, writes), "rates.save").props.onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(writes[0].models.A)), {
-    peak: { input: 1, cacheWrite: 3, output: 4 }, offPeak: { input: 2 },
+    peak: { input: 1, cacheWrite: 3, output: 4 }, offPeak: { input: 2 }, currency: "CNY",
   });
 });
