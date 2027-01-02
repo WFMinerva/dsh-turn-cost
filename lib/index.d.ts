@@ -110,13 +110,24 @@ export interface TurnCostRateEntry extends TurnCostRatePrices {
   offPeak?: TurnCostRatePrices;
   /** Handwritten previous cards, each with an exclusive end time in epoch milliseconds. */
   history?: Array<Omit<TurnCostRateEntry, "history"> & { before: number }>;
+  /**
+   * The currency of this entry's prices. Absent (or "CNY") means yuan;
+   * anything else needs a matching `fx` rate, and pricing converts to CNY
+   * at cost time. History snapshots share the entry's currency.
+   */
+  currency?: string;
   note?: string;
 }
+
+/** fx rates: `1 unit of <code> = <rate> CNY`. */
+export type TurnCostFxTable = Record<string, number>;
 
 /** The editor-managed overlay file (`~/.dsh/turn-cost-rates.json`). */
 export interface TurnCostRatesFile {
   version: 1;
+  /** The display currency; amounts always convert to and show as CNY. */
   currency: "CNY";
+  fx?: TurnCostFxTable;
   models: Record<string, TurnCostRateEntry>;
 }
 
@@ -134,6 +145,8 @@ export interface TurnCostRatesEffective {
   builtin: TurnCostRateListItem[];
   /** Entries currently in the editor-managed overlay. */
   custom: TurnCostRateListItem[];
+  /** The overlay's fx table, normalized to positive numbers. */
+  fx: TurnCostFxTable;
 }
 
 /** One `(provider, model)` pair observed in a session, with how often it appeared. */
